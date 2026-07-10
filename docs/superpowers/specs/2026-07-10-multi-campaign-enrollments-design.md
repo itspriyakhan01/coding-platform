@@ -77,14 +77,17 @@ Unsubscribe and bounce handling remain global safety rules. Either event suppres
 
 ## Dashboard and Leads UI
 
-The Leads tab remains contact-oriented. Each contact shows its active campaign memberships, and the existing selection controls can add another campaign without replacing current memberships.
+The Leads tab remains contact-oriented and replaces the current two large tables with three independently scrollable lead boxes:
 
-Aggregate contact placement follows these rules:
+- `New` contains imported contacts that have never been enrolled in a campaign;
+- `Active` contains contacts with at least one ready, waiting, sending, or paused enrollment;
+- `Done` contains contacts with enrollment history but no active enrollment, including replied, completed, unsubscribed, and bounced contacts.
 
-- a contact with at least one active enrollment appears in Active;
-- a contact with no active enrollment and at least one completed or stopped enrollment appears in Done;
-- an imported contact with no enrollment appears in Active as Unassigned and remains available for assignment;
-- unsubscribed and bounced contacts remain in Done and cannot be assigned.
+Each box has a stable viewport sized for the latest three lead cards. When more contacts exist, a `+N more` count appears and scrolling inside that box reveals the remaining cards one at a time with scroll snapping. Mouse wheel, trackpad, touch swipe, keyboard focus, and visible previous/next controls use the same scroll container. Scrolling one status box does not move the other boxes or the page.
+
+Each lead card keeps the existing selection and single-delete controls. Active and Done cards show the most recent campaign name and a `+N campaigns` control when the contact has additional campaign history. That control opens an in-app list of all campaign enrollments for the contact. New cards show `Not used in a campaign yet`.
+
+The existing bulk selection and `Assign campaign` workflow remains available for New, Active, and Done cards. Assignment adds another campaign without replacing current memberships. Unsubscribed and bounced cards remain visible in Done but cannot be selected for assignment.
 
 The Queue shows one row per due enrollment and includes the campaign name. Dashboard and campaign metrics are calculated from enrollments and linked sent/reply records. Campaign lead counts use unique contacts within that campaign so repeated historical enrollments do not inflate the audience count.
 
