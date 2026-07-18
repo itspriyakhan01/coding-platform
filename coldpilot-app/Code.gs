@@ -236,7 +236,11 @@ function saveSequence(sequence) {
 function saveCampaignSequence(campaignId, campaignName, sequence, automationStatus, stopOnReply) {
   return withScriptLock_(() => {
   ensureDatabase_();
-  const campaign = upsertCampaign_(campaignId || 'default', campaignName || 'Default Campaign', automationStatus, stopOnReply);
+  const requestedCampaignId = String(campaignId || 'default');
+  const existingCampaign = readObjects_('Campaigns')
+    .find((item) => String(item.campaignId) === requestedCampaignId);
+  if (!existingCampaign) throw new Error('Campaign no longer exists. Refresh and choose a campaign again.');
+  const campaign = upsertCampaign_(requestedCampaignId, campaignName || existingCampaign.name || 'Default Campaign', automationStatus, stopOnReply);
   const targetCampaignId = campaign.campaignId;
   const existingSteps = readObjects_('SequenceSteps')
     .filter((step) => String(step.campaignId || 'default') !== targetCampaignId);
@@ -410,8 +414,9 @@ function assignCampaignToLeads(leadIds, campaignId) {
   return withScriptLock_(() => {
   ensureDatabase_();
   const campaigns = readObjects_('Campaigns');
-  const targetCampaignId = resolveCampaignId_(campaignId, campaigns, 'default');
-  const campaign = campaigns.find((item) => item.campaignId === targetCampaignId) || { name: 'Default Campaign' };
+  const targetCampaignId = String(campaignId || '').trim();
+  const campaign = campaigns.find((item) => String(item.campaignId) === targetCampaignId);
+  if (!campaign) throw new Error('Choose a valid campaign before assigning leads.');
   const selectedIds = new Set((leadIds || []).map(String).filter(Boolean));
   const sequence = readObjects_('SequenceSteps');
   const enrollments = readObjects_('CampaignEnrollments');
@@ -597,6 +602,14 @@ function claimDueSends_(limit, options) {
     let changed = reconcileLoggedSendClaims_(executionRows, sentEmails, sequence);
     if (recoverStaleSendClaims_(executionRows, nowDate)) changed = true;
 
+    executionRows.forEach((row) => {
+      if (!['ready', 'waiting'].includes(String(row.status || ''))) return;
+      const issue = sendTimeIssue_(row.nextSendAt);
+      if (!issue || row.lastActivity === issue) return;
+      row.lastActivity = issue;
+      changed = true;
+    });
+
     executionRows
       .filter((row) => ['ready', 'waiting'].includes(row.status))
       .filter((row) => {
@@ -607,14 +620,15 @@ function claimDueSends_(limit, options) {
         const lead = enrollmentMode ? leadById.get(String(row.leadId)) : row;
         return lead && !pendingUnsubscribeEmails.has(String(lead.email || '').trim().toLowerCase());
       })
+      .filter((row) => !sendTimeIssue_(row.nextSendAt))
       .filter((row) => isSendDue_(row.nextSendAt, nowDate))
       .filter((row) => {
         const lead = enrollmentMode ? leadById.get(String(row.leadId)) : row;
         return lead && !suppression.has(String(lead.email).toLowerCase());
       })
       .filter((row) => isCampaignSendable_(row.campaignId, campaigns, options))
-      .slice(0, cap)
       .forEach((row, index) => {
+        if (claims.length >= cap) return;
         const lead = enrollmentMode ? leadById.get(String(row.leadId)) : row;
         const sentStep = Number(row.currentStep || 1);
         const campaignId = row.campaignId || 'default';
@@ -625,15 +639,21 @@ function claimDueSends_(limit, options) {
         }
 
         const campaignSteps = campaignStepsFor_(campaignId, sequence);
-        const step = campaignSteps.find((item) => Number(item.step) === sentStep) || campaignSteps[0];
+        const step = campaignSteps.find((item) => Number(item.step) === sentStep);
         if (!step) {
-          row.lastActivity = 'Skipped: campaign has no messages';
+          row.lastActivity = `Not sent: campaign message ${sentStep} is missing`;
           changed = true;
           return;
         }
 
         const subject = renderTemplate_(step.subject, lead);
         const renderedBody = renderMessageBodies_(step, lead);
+        const messageIssue = campaignMessageIssue_(step, subject, renderedBody.body, renderedBody.htmlBody, lead.email);
+        if (messageIssue) {
+          row.lastActivity = messageIssue;
+          changed = true;
+          return;
+        }
         const messageBody = appendComplianceFooter_(lead, renderedBody.body, renderedBody.htmlBody, settings);
         const claimId = `${Utilities.getUuid()}-${index}-${nowDate.getTime()}`;
         const previous = {
@@ -679,6 +699,10 @@ function claimDueSends_(limit, options) {
           body: messageBody.body,
           htmlBody: messageBody.htmlBody,
           sentStep: sentStep,
+          campaignId: campaignId,
+          scheduledFor: normalizeScheduledAt_(row.nextSendAt),
+          stepSnapshot: campaignStepSnapshot_(step),
+          automatedOnly: Boolean(options && options.automatedOnly),
           userEmail: userEmail,
           wasWaiting: previous.status === 'waiting',
           claimedAt: now
@@ -817,6 +841,42 @@ function claimedSendBlockReason_(claim) {
       return 'Skipped: unsubscribe requested';
     }
     if (!isMatchingSendClaim_(stateRow, claim)) return 'Skipped: campaign enrollment changed before send';
+
+    const recipient = String(lead.email || '').trim().toLowerCase();
+    const claimedRecipient = String(claim.lead.email || '').trim().toLowerCase();
+    if (!isValidRecipientEmail_(recipient) || recipient !== claimedRecipient) {
+      return 'Skipped: recipient changed or is invalid';
+    }
+
+    const campaignId = String(claim.campaignId || (claim.enrollment && claim.enrollment.campaignId) || claim.lead.campaignId || 'default');
+    if (String(stateRow.campaignId || claim.lead.campaignId || 'default') !== campaignId
+      || Number(stateRow.currentStep || 1) !== Number(claim.sentStep || 1)) {
+      return 'Skipped: campaign or message changed before send';
+    }
+    if (normalizeScheduledAt_(stateRow.nextSendAt) !== String(claim.scheduledFor || '')) {
+      return 'Skipped: sending time changed before send';
+    }
+
+    const campaigns = readObjects_('Campaigns');
+    if (!isCampaignSendable_(campaignId, campaigns, { automatedOnly: Boolean(claim.automatedOnly) })) {
+      return 'Skipped: campaign is no longer enabled for this send';
+    }
+
+    const step = campaignStepsFor_(campaignId, readObjects_('SequenceSteps'))
+      .find((item) => Number(item.step) === Number(claim.sentStep));
+    if (!step || campaignStepSnapshot_(step) !== String(claim.stepSnapshot || '')) {
+      return 'Skipped: campaign message changed before send';
+    }
+
+    const settings = objectFromSettings_(readObjects_('Settings'));
+    const subject = renderTemplate_(step.subject, lead);
+    const renderedBody = renderMessageBodies_(step, lead);
+    const issue = campaignMessageIssue_(step, subject, renderedBody.body, renderedBody.htmlBody, lead.email);
+    if (issue) return issue.replace(/^Not sent:/, 'Skipped:');
+    const currentMessage = appendComplianceFooter_(lead, renderedBody.body, renderedBody.htmlBody, settings);
+    if (subject !== claim.subject || currentMessage.body !== claim.body || currentMessage.htmlBody !== claim.htmlBody) {
+      return 'Skipped: recipient data or message settings changed before send';
+    }
     return '';
   });
 }
@@ -1526,6 +1586,7 @@ function isCampaignSendable_(campaignId, campaigns, options) {
   const id = String(campaignId || '').trim();
   const campaign = campaigns.find((item) => String(item.campaignId) === id);
   if (!campaign) return false;
+  if (campaign.status && String(campaign.status).toLowerCase() !== 'active') return false;
 
   const automationStatus = normalizeCampaignAutomation_(campaign.automationStatus);
   if (automationStatus === 'paused') return false;
@@ -1543,9 +1604,43 @@ function normalizeSendLimit_(preferred, fallback) {
 }
 
 function isSendDue_(nextSendAt, nowDate) {
-  if (!nextSendAt) return true;
   const scheduledTime = dateValue_(nextSendAt);
-  return !scheduledTime || scheduledTime <= nowDate.getTime();
+  return Boolean(scheduledTime) && scheduledTime <= nowDate.getTime();
+}
+
+function sendTimeIssue_(nextSendAt) {
+  if (!nextSendAt) return 'Not sent: sending time is missing';
+  return dateValue_(nextSendAt) ? '' : 'Not sent: sending time is invalid';
+}
+
+function isValidRecipientEmail_(email) {
+  return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(String(email || '').trim());
+}
+
+function campaignMessageIssue_(step, subject, body, htmlBody, recipient) {
+  if (!isValidRecipientEmail_(recipient)) return 'Not sent: recipient email is invalid';
+  const startsNewThread = normalizeThreadMode_(step && step.threadMode, step && step.step) === 'new';
+  if (startsNewThread && !String(subject || '').trim()) return 'Not sent: subject is empty';
+  const mode = String(step && step.messageMode || 'plain').toLowerCase();
+  const content = mode === 'html' ? htmlBody : body;
+  if (!String(content || '').trim()) return 'Not sent: message body is empty';
+  return '';
+}
+
+function campaignStepSnapshot_(step) {
+  const row = step || {};
+  return JSON.stringify({
+    campaignId: String(row.campaignId || 'default'),
+    step: Number(row.step || 1),
+    delayDays: Number(row.delayDays || 0),
+    delayUnit: String(row.delayUnit || 'days'),
+    subject: String(row.subject || ''),
+    body: String(row.body || ''),
+    messageMode: String(row.messageMode || 'plain'),
+    htmlBody: String(row.htmlBody || ''),
+    scheduledAt: normalizeScheduledAt_(row.scheduledAt),
+    threadMode: normalizeThreadMode_(row.threadMode, row.step)
+  });
 }
 
 function recoverStaleSendClaims_(rows, nowDate) {
@@ -1921,19 +2016,25 @@ function escapeAttribute_(value) {
 function getReplyThread_(reply, lead) {
   if (reply.threadId) {
     const thread = GmailApp.getThreadById(reply.threadId);
-    if (thread) return thread;
+    if (thread && String(thread.getId()) === String(reply.threadId) && threadContainsEmail_(thread, lead.email)) {
+      return thread;
+    }
   }
 
   const safeSubject = String(reply.subject || '').replace(/^re:\s*/i, '').replace(/"/g, '');
-  const threads = GmailApp.search(`from:${lead.email} subject:"${safeSubject}" newer_than:30d`, 0, 1);
-  return threads.length ? threads[0] : null;
+  if (!safeSubject) return null;
+  const threads = GmailApp.search(`from:${lead.email} subject:"${safeSubject}" newer_than:30d`, 0, 10)
+    .filter((thread) => threadMatchesSentEmail_(thread, lead.email, safeSubject));
+  return threads.length === 1 ? threads[0] : null;
 }
 
 function sendCampaignMessage_(lead, step, subject, body, htmlBody, sentEmails) {
   const startNewThread = shouldStartNewThread_(lead, step);
   if (!startNewThread && lead.threadId) {
     const existingThread = GmailApp.getThreadById(lead.threadId);
-    if (existingThread && String(existingThread.getId()) === String(lead.threadId)) {
+    if (existingThread
+      && String(existingThread.getId()) === String(lead.threadId)
+      && threadContainsEmail_(existingThread, lead.email)) {
       return sendThreadFollowUp_(existingThread, body, htmlBody);
     }
   }
@@ -2048,7 +2149,11 @@ function findVerifiedSentThread_(lead, sentEmails) {
   for (const sentEmail of recent) {
     if (sentEmail.threadId) {
       const thread = GmailApp.getThreadById(sentEmail.threadId);
-      if (thread) return thread;
+      if (thread
+        && String(thread.getId()) === String(sentEmail.threadId)
+        && threadMatchesSentEmail_(thread, email, sentEmail.subject)) {
+        return thread;
+      }
     }
   }
 
@@ -2066,8 +2171,14 @@ function findVerifiedSentThread_(lead, sentEmails) {
 function threadMatchesSentEmail_(thread, email, subject) {
   if (!thread || !thread.getFirstMessageSubject || !thread.getMessages) return false;
   if (normalizeReplySubject_(thread.getFirstMessageSubject()) !== normalizeReplySubject_(subject)) return false;
+  return threadContainsEmail_(thread, email);
+}
+
+function threadContainsEmail_(thread, email) {
+  if (!thread || typeof thread.getMessages !== 'function') return false;
   const normalizedEmail = String(email || '').trim().toLowerCase();
-  return thread.getMessages().some((message) => messageContainsEmail_(message, normalizedEmail));
+  return Boolean(normalizedEmail)
+    && thread.getMessages().some((message) => messageContainsEmail_(message, normalizedEmail));
 }
 
 function messageContainsEmail_(message, email) {

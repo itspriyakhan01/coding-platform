@@ -454,6 +454,7 @@ function runSaveCampaignSequence({ leads, sequence, enrollments = [] }) {
   context.upsertCampaign_ = () => ({ campaignId: 'default', name: 'Default Campaign' });
   context.readObjects_ = (name) => {
     const tables = {
+      Campaigns: [{ campaignId: 'default', name: 'Default Campaign' }],
       SequenceSteps: [],
       Leads: leads,
       CampaignEnrollments: enrollments
@@ -496,6 +497,7 @@ function runSaveAutomaticCampaign({ leads = [], sequence = [], existingTriggers 
   });
   context.readObjects_ = (name) => {
     const tables = {
+      Campaigns: [{ campaignId: 'default', name: 'Default Campaign' }],
       Settings: [],
       SequenceSteps: [],
       Leads: leads
@@ -669,6 +671,48 @@ function runEnrollmentSendBatch({ enrollments, campaigns }) {
 
   context.sendDueBatch(10);
   return { writes, appends, enrollments: enrollmentRows };
+}
+
+function guardedClaimHarness({ leads, campaigns, sequence, enrollments = [] }) {
+  let leadRows = leads.map((row) => ({ ...row }));
+  let campaignRows = campaigns.map((row) => ({ ...row }));
+  let sequenceRows = sequence.map((row) => ({ ...row }));
+  let enrollmentRows = enrollments.map((row) => ({ ...row }));
+  const context = loadCode({
+    ScriptApp: {
+      getService: () => ({ getUrl: () => '' })
+    }
+  });
+
+  context.ensureDatabase_ = () => {};
+  context.getCurrentUserEmail_ = () => 'sender@example.com';
+  context.readObjects_ = (name) => {
+    const tables = {
+      Settings: [{ key: 'includeUnsubscribeFooter', value: 'false' }],
+      Leads: leadRows,
+      CampaignEnrollments: enrollmentRows,
+      Campaigns: campaignRows,
+      SequenceSteps: sequenceRows,
+      SentEmails: [],
+      SuppressionList: []
+    };
+    return (tables[name] || []).map((row) => ({ ...row }));
+  };
+  context.writeObjects_ = (name, rows) => {
+    const copy = rows.map((row) => ({ ...row }));
+    if (name === 'Leads') leadRows = copy;
+    if (name === 'CampaignEnrollments') enrollmentRows = copy;
+  };
+
+  return {
+    context,
+    claims: (limit = 10, options) => context.claimDueSends_(limit, options),
+    leads: () => leadRows.map((row) => ({ ...row })),
+    enrollments: () => enrollmentRows.map((row) => ({ ...row })),
+    setLeads: (rows) => { leadRows = rows.map((row) => ({ ...row })); },
+    setCampaigns: (rows) => { campaignRows = rows.map((row) => ({ ...row })); },
+    setSequence: (rows) => { sequenceRows = rows.map((row) => ({ ...row })); }
+  };
 }
 
 function runUnsubscribeMutation({ leads, enrollments }) {
@@ -2055,6 +2099,10 @@ test('same-thread follow-up sends through a verified reply draft', () => {
   const targetThread = {
     getId: () => 'thread-1',
     getFirstMessageSubject: () => 'Original subject',
+    getMessages: () => [{
+      getTo: () => 'alex@example.com',
+      getFrom: () => 'sender@example.com'
+    }],
     createDraftReplyAll: (body, options) => {
       events.push({ type: 'draft', body, options });
       return {
@@ -2086,6 +2134,10 @@ test('same-thread follow-up rejects a reply draft attached to another Gmail thre
   let sent = false;
   const targetThread = {
     getId: () => 'thread-1',
+    getMessages: () => [{
+      getTo: () => 'alex@example.com',
+      getFrom: () => 'sender@example.com'
+    }],
     createDraftReplyAll: () => ({
       getMessage: () => ({ getThread: () => ({ getId: () => 'thread-2' }) }),
       deleteDraft: () => { deleted = true; },
@@ -2136,6 +2188,61 @@ test('same-thread follow-up refuses a mismatched stored Gmail thread before send
 
   assert.equal(result, null);
   assert.equal(sent, false);
+});
+
+test('same-thread follow-up refuses a stored thread belonging to another recipient', () => {
+  let replied = false;
+  const wrongThread = {
+    getId: () => 'thread-1',
+    getMessages: () => [{
+      getTo: () => 'someone-else@example.com',
+      getFrom: () => 'sender@example.com'
+    }],
+    createDraftReplyAll: () => {
+      replied = true;
+      throw new Error('must not reply to the wrong recipient thread');
+    }
+  };
+  const context = loadCode();
+  context.GmailApp = {
+    getThreadById: () => wrongThread,
+    search: () => []
+  };
+
+  const result = context.sendCampaignMessage_(
+    { id: 'lead-1', email: 'alex@example.com', status: 'waiting', threadId: 'thread-1' },
+    { step: 2, threadMode: 'followup' },
+    'Follow-up',
+    'Body',
+    '',
+    []
+  );
+
+  assert.equal(result, null);
+  assert.equal(replied, false);
+});
+
+test('inbox reply thread lookup rejects a stored thread for another recipient', () => {
+  const wrongThread = {
+    getId: () => 'wrong-thread',
+    getFirstMessageSubject: () => 'quick idea',
+    getMessages: () => [{
+      getTo: () => 'someone-else@example.com',
+      getFrom: () => 'sender@example.com'
+    }]
+  };
+  const context = loadCode();
+  context.GmailApp = {
+    getThreadById: () => wrongThread,
+    search: () => []
+  };
+
+  const result = context.getReplyThread_(
+    { threadId: 'wrong-thread', subject: 'Re: quick idea' },
+    { email: 'alex@example.com' }
+  );
+
+  assert.equal(result, null);
 });
 
 test('new-thread step disambiguates a subject already used for that lead', () => {
@@ -2828,5 +2935,154 @@ test('two campaigns due for one contact are both claimed and sent', () => {
   assert.deepEqual(
     enrollments.map((row) => row.threadId),
     ['thread-a', 'thread-b']
+  );
+});
+
+test('missing or invalid sending times are never treated as due', () => {
+  const context = loadCode();
+  const now = new Date('2026-07-18T10:00:00.000Z');
+
+  assert.equal(context.isSendDue_('', now), false);
+  assert.equal(context.isSendDue_('not-a-date', now), false);
+  assert.equal(context.isSendDue_('2026-07-18T09:59:00.000Z', now), true);
+  assert.equal(context.sendTimeIssue_(''), 'Not sent: sending time is missing');
+  assert.equal(context.sendTimeIssue_('not-a-date'), 'Not sent: sending time is invalid');
+});
+
+test('a missing campaign step is not replaced with step one and does not consume batch capacity', () => {
+  const dueAt = '2020-01-01T09:15:00.000Z';
+  const harness = guardedClaimHarness({
+    campaigns: [{ campaignId: 'default', status: 'active', automationStatus: 'manual' }],
+    sequence: [{
+      campaignId: 'default',
+      step: 1,
+      subject: 'Correct message',
+      body: 'Correct body',
+      messageMode: 'plain',
+      threadMode: 'new'
+    }],
+    leads: [{
+      id: 'lead-missing-step',
+      email: 'missing@example.com',
+      campaignId: 'default',
+      status: 'waiting',
+      currentStep: 2,
+      nextSendAt: dueAt
+    }, {
+      id: 'lead-valid',
+      email: 'valid@example.com',
+      campaignId: 'default',
+      status: 'ready',
+      currentStep: 1,
+      nextSendAt: dueAt
+    }]
+  });
+
+  const claims = harness.claims(1);
+
+  assert.equal(claims.length, 1);
+  assert.equal(claims[0].lead.id, 'lead-valid');
+  assert.match(harness.leads()[0].lastActivity, /message 2 is missing/);
+});
+
+test('empty or invalid campaign messages are blocked before Gmail', () => {
+  const harness = guardedClaimHarness({
+    campaigns: [{ campaignId: 'default', status: 'active', automationStatus: 'automatic' }],
+    sequence: [{
+      campaignId: 'default',
+      step: 1,
+      subject: '',
+      body: '',
+      messageMode: 'plain',
+      threadMode: 'new'
+    }],
+    leads: [{
+      id: 'lead-1',
+      email: 'alex@example.com',
+      campaignId: 'default',
+      status: 'ready',
+      currentStep: 1,
+      nextSendAt: '2020-01-01T09:15:00.000Z'
+    }]
+  });
+
+  assert.equal(harness.claims(10, { automatedOnly: true }).length, 0);
+  assert.match(harness.leads()[0].lastActivity, /subject is empty/);
+});
+
+test('pre-send guard blocks campaign content changed after claiming', () => {
+  const originalStep = {
+    campaignId: 'default',
+    step: 1,
+    subject: 'Original subject',
+    body: 'Original body',
+    messageMode: 'plain',
+    threadMode: 'new'
+  };
+  const harness = guardedClaimHarness({
+    campaigns: [{ campaignId: 'default', status: 'active', automationStatus: 'automatic' }],
+    sequence: [originalStep],
+    leads: [{
+      id: 'lead-1',
+      email: 'alex@example.com',
+      campaignId: 'default',
+      status: 'ready',
+      currentStep: 1,
+      nextSendAt: '2020-01-01T09:15:00.000Z'
+    }]
+  });
+  const claim = harness.claims(1, { automatedOnly: true })[0];
+  harness.setSequence([{ ...originalStep, body: 'Changed after claim' }]);
+
+  assert.equal(harness.context.claimedSendBlockReason_(claim), 'Skipped: campaign message changed before send');
+});
+
+test('pre-send guard blocks recipient and campaign state changed after claiming', () => {
+  const campaign = { campaignId: 'default', status: 'active', automationStatus: 'automatic' };
+  const step = {
+    campaignId: 'default',
+    step: 1,
+    subject: 'Hello',
+    body: 'Body',
+    messageMode: 'plain',
+    threadMode: 'new'
+  };
+  const lead = {
+    id: 'lead-1',
+    email: 'alex@example.com',
+    campaignId: 'default',
+    status: 'ready',
+    currentStep: 1,
+    nextSendAt: '2020-01-01T09:15:00.000Z'
+  };
+  const recipientHarness = guardedClaimHarness({ campaigns: [campaign], sequence: [step], leads: [lead] });
+  const recipientClaim = recipientHarness.claims(1, { automatedOnly: true })[0];
+  recipientHarness.setLeads(recipientHarness.leads().map((row) => ({ ...row, email: 'other@example.com' })));
+  assert.equal(recipientHarness.context.claimedSendBlockReason_(recipientClaim), 'Skipped: recipient changed or is invalid');
+
+  const campaignHarness = guardedClaimHarness({ campaigns: [campaign], sequence: [step], leads: [lead] });
+  const campaignClaim = campaignHarness.claims(1, { automatedOnly: true })[0];
+  campaignHarness.setCampaigns([{ ...campaign, automationStatus: 'paused' }]);
+  assert.equal(campaignHarness.context.claimedSendBlockReason_(campaignClaim), 'Skipped: campaign is no longer enabled for this send');
+});
+
+test('assignment rejects a stale campaign id instead of falling back to default', () => {
+  assert.throws(() => runAssignCampaignWithoutBootstrap({
+    leads: [{ id: 'lead-1', email: 'alex@example.com' }],
+    campaigns: [{ campaignId: 'default', name: 'Default Campaign' }],
+    campaignId: 'deleted-campaign'
+  }), /valid campaign/);
+});
+
+test('saving rejects a stale campaign id instead of creating another campaign', () => {
+  const context = loadCode();
+  context.ensureDatabase_ = () => {};
+  context.readObjects_ = (name) => name === 'Campaigns'
+    ? [{ campaignId: 'default', name: 'Default Campaign' }]
+    : [];
+
+  assert.throws(
+    () => context.saveCampaignSequence('deleted-campaign', 'Deleted Campaign', []),
+    /no longer exists/
   );
 });

@@ -1131,7 +1131,7 @@ function renderQueue() {
     .filter((item) => isQueueEligible(item.enrollment, now))
     .sort((left, right) => nextSendTimeFor(left.enrollment) - nextSendTimeFor(right.enrollment))
     .slice(0, Number(state.settings.dailyCap || 25));
-  const dueCount = queue.filter(({ enrollment }) => !enrollment.nextSendAt || nextSendTimeFor(enrollment) <= now).length;
+  const dueCount = queue.filter(({ enrollment }) => nextSendTimeFor(enrollment) > 0 && nextSendTimeFor(enrollment) <= now).length;
   const upcomingCount = queue.length - dueCount;
   panels.queue.innerHTML = `
     <div class="panel">
@@ -1185,7 +1185,8 @@ function activityTimeFor(lead) {
 
 function isQueueEligible(enrollment, now = Date.now()) {
   if (!isSendableLead(enrollment)) return false;
-  return !enrollment.nextSendAt || nextSendTimeFor(enrollment) <= now + QUEUE_LOOKAHEAD_MS;
+  return nextSendTimeFor(enrollment) > 0
+    && nextSendTimeFor(enrollment) <= now + QUEUE_LOOKAHEAD_MS;
 }
 
 function isSendableLead(enrollment) {
