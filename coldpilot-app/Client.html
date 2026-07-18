@@ -1,0 +1,1795 @@
+<script>
+const AUTO_SYNC_MS = 1 * 60 * 1000;
+const QUEUE_REFRESH_MS = 60 * 1000;
+const QUEUE_LOOKAHEAD_MS = 24 * 60 * 60 * 1000;
+
+const state = {
+  currentUser: '',
+  campaigns: [],
+  selectedCampaignId: 'default',
+  leads: [],
+  enrollments: [],
+  sequence: [],
+  settings: {},
+  triggerStatus: { installed: false, currentUser: '' },
+  campaignStats: [],
+  stats: { dueToday: 0, sent: 0, replies: 0, paused: 0 },
+  syncInFlight: false,
+  pendingSyncOptions: null,
+  dataLoadInFlight: false,
+  fastMutationVersion: 0,
+  fastMutationsInFlight: 0,
+  fastMutationRefreshNeeded: false,
+  campaignDrafts: {}
+};
+
+const panels = {};
+
+document.addEventListener('DOMContentLoaded', () => {
+  ['dashboard', 'leads', 'sequence', 'queue', 'settings'].forEach((tab) => {
+    panels[tab] = document.querySelector(`#tab-${tab}`);
+  });
+
+  document.querySelectorAll('.nav-item').forEach((button) => {
+    button.addEventListener('click', () => setActiveTab(button.dataset.tab));
+  });
+
+  document.querySelector('#csv-input').addEventListener('change', handleCsvImport);
+  document.querySelector('#sync-replies').addEventListener('click', () => syncReplies({ silent: false }));
+  document.addEventListener('click', handleActionClick);
+  document.addEventListener('change', handleActionChange);
+  document.addEventListener('input', handleCampaignDraftInput);
+
+  loadData();
+  startAutoReplySync();
+  startQueueCountdown();
+});
+
+function loadData(options = {}) {
+  if (options.silent && state.dataLoadInFlight) return;
+  state.dataLoadInFlight = true;
+  if (!options.silent) showNotice('Loading your Sheet data...');
+  google.script.run
+    .withSuccessHandler((data) => {
+      state.dataLoadInFlight = false;
+      applyData(data);
+      if (!options.silent) showNotice('');
+    })
+    .withFailureHandler((error) => {
+      state.dataLoadInFlight = false;
+      showError(error);
+    })
+    .getBootstrapData();
+}
+
+function applyData(data) {
+  state.currentUser = data.currentUser || 'signed-in sender';
+  const campaigns = data.campaigns && data.campaigns.length
+    ? data.campaigns
+    : [{ campaignId: 'default', name: 'Default Campaign', status: 'active', automationStatus: 'manual', stopOnReply: true }];
+  state.campaigns = campaigns.map((campaign) => ({
+    ...campaign,
+    automationStatus: normalizeCampaignAutomation(campaign.automationStatus),
+    stopOnReply: normalizeStopOnReply(campaign.stopOnReply)
+  }));
+  if (!state.campaigns.some((campaign) => campaign.campaignId === state.selectedCampaignId)) {
+    state.selectedCampaignId = state.campaigns[0].campaignId || 'default';
+  }
+  state.leads = data.leads || [];
+  state.enrollments = data.enrollments || [];
+  state.sequence = data.sequence || [];
+  state.settings = data.settings || {};
+  state.triggerStatus = data.triggerStatus || { installed: false, currentUser: state.currentUser };
+  state.campaignStats = data.campaignStats || [];
+  state.stats = data.stats || { dueToday: 0, sent: 0, replies: 0, paused: 0 };
+  restoreCampaignDrafts();
+  document.querySelector('#active-user').textContent = state.currentUser;
+  render();
+}
+
+function runFastMutation(options) {
+  const snapshot = snapshotFastState();
+  const startedTab = activeTabId();
+  const mutationVersion = ++state.fastMutationVersion;
+  state.fastMutationsInFlight += 1;
+  if (options.optimisticUpdate) options.optimisticUpdate();
+  render();
+  if (options.activeTab) setActiveTab(options.activeTab);
+  showNotice(options.workingNotice || 'Saving...');
+
+  options.serverCall(
+    google.script.run
+      .withSuccessHandler((data) => {
+        if (options.onSuccess) options.onSuccess(data);
+        mergeFastResponse(data);
+        showNotice(options.successNotice || 'Saved.');
+        setActiveTabIfStillOn(startedTab, options.activeTab);
+        finishFastMutation();
+      })
+      .withFailureHandler((error) => {
+        if (mutationVersion === state.fastMutationVersion) {
+          restoreFastState(snapshot);
+        } else {
+          state.fastMutationRefreshNeeded = true;
+          render();
+        }
+        showError(error);
+        finishFastMutation();
+      })
+  );
+}
+
+function finishFastMutation() {
+  state.fastMutationsInFlight = Math.max(0, state.fastMutationsInFlight - 1);
+  if (!state.fastMutationsInFlight && state.fastMutationRefreshNeeded) {
+    state.fastMutationRefreshNeeded = false;
+    loadData({ silent: true });
+  }
+}
+
+function snapshotFastState() {
+  return {
+    selectedCampaignId: state.selectedCampaignId,
+    campaigns: cloneFastData(state.campaigns),
+    leads: cloneFastData(state.leads),
+    enrollments: cloneFastData(state.enrollments),
+    sequence: cloneFastData(state.sequence),
+    settings: cloneFastData(state.settings),
+    triggerStatus: cloneFastData(state.triggerStatus),
+    campaignStats: cloneFastData(state.campaignStats),
+    stats: cloneFastData(state.stats)
+  };
+}
+
+function restoreFastState(snapshot) {
+  state.selectedCampaignId = snapshot.selectedCampaignId;
+  state.campaigns = snapshot.campaigns;
+  state.leads = snapshot.leads;
+  state.enrollments = snapshot.enrollments;
+  state.sequence = snapshot.sequence;
+  state.settings = snapshot.settings;
+  state.triggerStatus = snapshot.triggerStatus;
+  state.campaignStats = snapshot.campaignStats;
+  state.stats = snapshot.stats;
+  render();
+}
+
+function cloneFastData(value) {
+  return JSON.parse(JSON.stringify(value || (Array.isArray(value) ? [] : {})));
+}
+
+function mergeFastResponse(data) {
+  if (!data) return;
+  if (data.currentUser || data.campaigns || data.leads || data.stats || data.campaignStats) {
+    applyData(data);
+    return;
+  }
+
+  if (data.selectedCampaignId) state.selectedCampaignId = data.selectedCampaignId;
+  if (data.campaign) upsertCampaignState(data.campaign);
+  if (data.sequence) replaceCampaignSequence(data.selectedCampaignId || data.campaign?.campaignId || state.selectedCampaignId, data.sequence);
+  if (data.updatedLeads) mergeLeadRows(data.updatedLeads);
+  if (data.updatedEnrollments) mergeEnrollmentRows(data.updatedEnrollments);
+  if (data.createdEnrollments) mergeEnrollmentRows(data.createdEnrollments);
+  if (data.skippedLeadIds) removeSkippedOptimisticEnrollments(data.skippedLeadIds, data.campaignId);
+  if (data.deletedLeadIds) applyOptimisticDeleteLeads(data.deletedLeadIds);
+  if (data.settings) state.settings = { ...state.settings, ...data.settings };
+  if (data.triggerStatus) state.triggerStatus = data.triggerStatus;
+  render();
+}
+
+function activeTabId() {
+  const active = document.querySelector('.nav-item.active');
+  return active ? active.dataset.tab : '';
+}
+
+function setActiveTabIfStillOn(startedTab, targetTab) {
+  if (!targetTab) return;
+  if (activeTabId() === startedTab) setActiveTab(targetTab);
+}
+
+function startAutoReplySync() {
+  setInterval(() => {
+    if (state.triggerStatus?.installed) return;
+    syncReplies({ silent: true });
+  }, AUTO_SYNC_MS);
+}
+
+function startQueueCountdown() {
+  setInterval(() => {
+    renderQueue();
+    if (state.triggerStatus?.installed) loadData({ silent: true });
+  }, QUEUE_REFRESH_MS);
+}
+
+async function handleCsvImport(event) {
+  const file = event.target.files[0];
+  if (!file) return;
+  const startedTab = activeTabId();
+
+  try {
+    const text = await file.text();
+    const importData = parseCsvImport(text);
+    const leads = importData.leads;
+    if (!leads.length) {
+      showError('No valid leads found. Add an email column or put one email address per line.');
+      event.target.value = '';
+      return;
+    }
+    const confirmed = await showConfirmDialog({
+      title: 'Import CSV',
+      message: `ColdPilot found ${leads.length} ${leads.length === 1 ? 'lead' : 'leads'}.`,
+      detail: csvImportPreview(importData),
+      confirmText: 'Import leads'
+    });
+    if (!confirmed) {
+      event.target.value = '';
+      return;
+    }
+    showNotice(`Importing ${leads.length} leads...`);
+    google.script.run
+      .withSuccessHandler((data) => {
+        applyData(data);
+        showNotice(`Imported ${leads.length} leads.`);
+        setActiveTabIfStillOn(startedTab, 'leads');
+      })
+      .withFailureHandler(showError)
+      .importLeads(leads, '');
+  } catch (error) {
+    showError(error);
+    event.target.value = '';
+  }
+}
+
+function handleActionClick(event) {
+  if (!(event.target instanceof HTMLElement)) return;
+  if (event.target.id === 'send-batch') sendBatch();
+  if (event.target.id === 'save-sequence') saveSequence();
+  if (event.target.id === 'create-campaign') createCampaign();
+  if (event.target.id === 'delete-campaign') deleteCampaign();
+  if (event.target.id === 'add-sequence-step') addSequenceStep();
+  if (event.target.dataset.previewStep) previewSequenceStep(event.target.dataset.previewStep);
+  if (event.target.dataset.deleteSequenceStep) deleteSequenceStep(event.target.dataset.deleteSequenceStep);
+  if (event.target.dataset.deleteQueueLead) deleteQueueLead(event.target.dataset.deleteQueueLead);
+  if (event.target.dataset.deleteLead) deleteLeadFromTable(event.target.dataset.deleteLead);
+  if (event.target.dataset.scrollLeadBox) {
+    const [bucket, direction] = event.target.dataset.scrollLeadBox.split(':');
+    scrollLeadBox(bucket, Number(direction));
+  }
+  if (event.target.dataset.campaignHistory) showCampaignHistoryDialog(event.target.dataset.campaignHistory);
+  if (event.target.id === 'assign-campaign') assignSelectedCampaign();
+  if (event.target.id === 'delete-selected-leads') deleteSelectedLeads();
+  if (event.target.id === 'save-settings') saveSettings();
+  if (event.target.dataset.campaignCard) {
+    state.selectedCampaignId = event.target.dataset.campaignCard;
+    renderSequence();
+    renderLeads();
+  }
+}
+
+function handleActionChange(event) {
+  if (!(event.target instanceof HTMLElement)) return;
+  if (event.target.matches('[data-field="messageMode"]')) {
+    updateMessageModeFields(event.target.closest('.step-card'));
+  }
+  if (event.target.id === 'campaign-select') {
+    state.selectedCampaignId = event.target.value || 'default';
+    renderSequence();
+  }
+  if (event.target.id === 'select-all-leads') {
+    document.querySelectorAll('[data-lead-checkbox]').forEach((checkbox) => {
+      if (!checkbox.disabled) checkbox.checked = event.target.checked;
+    });
+  }
+  handleCampaignDraftInput(event);
+}
+
+function handleCampaignDraftInput(event) {
+  const target = event && event.target;
+  if (!(target instanceof HTMLElement)) return;
+  const isCampaignField = target.matches(
+    '#campaign-name, #campaign-automation-select, #campaign-stop-on-reply, .step-card [data-field]'
+  );
+  if (isCampaignField) captureCampaignDraft();
+}
+
+function captureCampaignDraft() {
+  const campaignId = document.querySelector('#campaign-select')?.value || state.selectedCampaignId || 'default';
+  if (!document.querySelector('.step-card')) return;
+  state.campaignDrafts[campaignId] = {
+    campaignId: campaignId,
+    name: document.querySelector('#campaign-name')?.value || campaignNameFor(campaignId),
+    automationStatus: document.querySelector('#campaign-automation-select')?.value || 'manual',
+    stopOnReply: document.querySelector('#campaign-stop-on-reply')?.checked !== false,
+    sequence: sequenceFromStepCards()
+  };
+}
+
+function restoreCampaignDrafts() {
+  Object.entries(state.campaignDrafts || {}).forEach(([campaignId, draft]) => {
+    if (!state.campaigns.some((campaign) => String(campaign.campaignId) === String(campaignId))) {
+      delete state.campaignDrafts[campaignId];
+      return;
+    }
+    upsertCampaignState({
+      campaignId: campaignId,
+      name: draft.name,
+      status: 'active',
+      automationStatus: draft.automationStatus,
+      stopOnReply: draft.stopOnReply
+    });
+    replaceCampaignSequence(campaignId, draft.sequence || []);
+  });
+}
+
+function clearCampaignDraft(campaignId) {
+  delete state.campaignDrafts[String(campaignId || state.selectedCampaignId || 'default')];
+}
+
+function hasUnsavedCampaignDraft() {
+  return Boolean(state.campaignDrafts[String(state.selectedCampaignId || 'default')]);
+}
+
+function sendBatch() {
+  const limit = Number(document.querySelector('#batch-limit')?.value || state.settings.dailyCap || 25);
+  const startedTab = activeTabId();
+  showNotice(`Sending up to ${limit} due emails from ${state.currentUser}...`);
+  google.script.run
+    .withSuccessHandler((data) => {
+      const notice = sendSummaryNotice(data.sendSummary);
+      applyData(data);
+      showNotice(notice);
+      setActiveTabIfStillOn(startedTab, 'dashboard');
+    })
+    .withFailureHandler(showError)
+    .sendDueBatch(limit);
+}
+
+function sendSummaryNotice(summary) {
+  const claimed = Number(summary?.claimed || 0);
+  const sent = Number(summary?.sent || 0);
+  const failed = Number(summary?.failed || 0);
+  const paused = Number(summary?.paused || 0);
+  const skipped = Number(summary?.skipped || 0);
+  const errors = Array.isArray(summary?.errors) ? summary.errors : [];
+
+  if (!claimed) {
+    return 'No emails are due yet. Queue also previews emails scheduled within the next 24 hours.';
+  }
+  if (failed || paused || skipped) {
+    const detail = errors[0] ? ` ${errors[0]}` : '';
+    return `Sent ${sent} of ${claimed}. ${failed} failed, ${paused} paused, ${skipped} skipped.${detail}`;
+  }
+  return `Sent ${sent} email${sent === 1 ? '' : 's'}.`;
+}
+
+function syncReplies(options = {}) {
+  if (state.syncInFlight) {
+    queueSyncReplies(options);
+    return;
+  }
+  const syncOptions = { silent: Boolean(options.silent) };
+  const startedTab = activeTabId();
+  state.syncInFlight = true;
+  if (!syncOptions.silent) showNotice('Checking Gmail for replies...');
+  google.script.run
+    .withSuccessHandler((data) => {
+      applyData(data);
+      if (!syncOptions.silent) {
+        showNotice('Reply sync finished.');
+        setActiveTabIfStillOn(startedTab, 'dashboard');
+      }
+      finishSyncReplies();
+    })
+    .withFailureHandler((error) => {
+      if (!syncOptions.silent) showError(error);
+      finishSyncReplies();
+    })
+    .syncReplies();
+}
+
+function queueSyncReplies(options) {
+  const pendingWasSilent = state.pendingSyncOptions ? state.pendingSyncOptions.silent : true;
+  state.pendingSyncOptions = { silent: Boolean(pendingWasSilent && options.silent) };
+  if (!options.silent) showNotice('Reply sync queued...');
+}
+
+function finishSyncReplies() {
+  state.syncInFlight = false;
+  const pendingOptions = state.pendingSyncOptions;
+  state.pendingSyncOptions = null;
+  if (pendingOptions) syncReplies(pendingOptions);
+}
+
+function saveSequence() {
+  const campaignId = document.querySelector('#campaign-select')?.value || state.selectedCampaignId || 'default';
+  const campaignName = document.querySelector('#campaign-name')?.value || campaignNameFor(campaignId);
+  const automationStatus = document.querySelector('#campaign-automation-select')?.value || currentCampaign().automationStatus || 'manual';
+  const stopOnReply = document.querySelector('#campaign-stop-on-reply')?.checked !== false;
+  const sequence = sequenceFromStepCards();
+  if (!sequence.length) {
+    showError('Add at least one message.');
+    return;
+  }
+
+  runFastMutation({
+    workingNotice: 'Campaign saved. Syncing...',
+    successNotice: 'Campaign saved.',
+    activeTab: 'sequence',
+    optimisticUpdate: () => applyOptimisticSequenceSave(campaignId, campaignName, sequence, automationStatus, stopOnReply),
+    onSuccess: () => clearCampaignDraft(campaignId),
+    serverCall: (runner) => runner.saveCampaignSequence(campaignId, campaignName, sequence, automationStatus, stopOnReply)
+  });
+}
+
+function sequenceFromStepCards() {
+  return [...document.querySelectorAll('.step-card')].map((card, index) => ({
+    step: index + 1,
+    delayDays: Number(fieldValue(card, 'delayDays', 0)),
+    subject: fieldValue(card, 'subject'),
+    body: fieldValue(card, 'body'),
+    delayUnit: fieldValue(card, 'delayUnit', 'days'),
+    messageMode: fieldValue(card, 'messageMode', 'plain'),
+    htmlBody: fieldValue(card, 'htmlBody'),
+    scheduledAt: datetimeLocalToIso(fieldValue(card, 'scheduledAt')),
+    threadMode: index === 0 ? 'new' : fieldValue(card, 'threadMode', 'followup')
+  }));
+}
+
+function fieldValue(card, field, fallback = '') {
+  const input = card.querySelector(`[data-field="${field}"]`);
+  return input ? input.value : fallback;
+}
+
+function addSequenceStep() {
+  const steps = sequenceFromStepCards();
+  const nextStep = defaultSequenceStep(steps.length + 1);
+  nextStep.scheduledAt = suggestedNextSendingTime(steps);
+  replaceSelectedCampaignSequence(steps.concat(nextStep));
+  renderSequence();
+  captureCampaignDraft();
+}
+
+function deleteSequenceStep(stepNumber) {
+  const targetStep = Number(stepNumber);
+  const steps = sequenceFromStepCards();
+  if (steps.length <= 1) {
+    showError('Keep at least one message in the campaign.');
+    return;
+  }
+
+  const nextSteps = steps
+    .filter((step) => Number(step.step) !== targetStep)
+    .map((step, index) => ({ ...step, step: index + 1 }));
+  replaceSelectedCampaignSequence(nextSteps);
+  renderSequence();
+  captureCampaignDraft();
+}
+
+function replaceSelectedCampaignSequence(steps) {
+  const campaignId = state.selectedCampaignId || 'default';
+  const nextSteps = steps.map((step, index) => ({
+    ...defaultSequenceStep(index + 1),
+    ...step,
+    campaignId: campaignId,
+    step: index + 1,
+    threadMode: index === 0 ? 'new' : (step.threadMode || 'followup')
+  }));
+
+  state.sequence = state.sequence
+    .filter((step) => String(step.campaignId || 'default') !== campaignId)
+    .concat(nextSteps);
+}
+
+function applyOptimisticSequenceSave(campaignId, campaignName, sequence, automationStatus, stopOnReply) {
+  const targetCampaignId = campaignId || state.selectedCampaignId || 'default';
+  state.selectedCampaignId = targetCampaignId;
+  upsertCampaignState({
+    campaignId: targetCampaignId,
+    name: campaignName || campaignNameFor(targetCampaignId),
+    status: 'active',
+    automationStatus: automationStatus || 'manual',
+    stopOnReply: normalizeStopOnReply(stopOnReply)
+  });
+  replaceCampaignSequence(targetCampaignId, sequence);
+  const nextSendAt = initialSendAtForCampaign(targetCampaignId, sequence, new Date());
+  state.leads = state.leads.map((lead) => {
+    if (String(lead.campaignId || 'default') !== targetCampaignId) return lead;
+    if (lead.status !== 'ready') return lead;
+    if (Number(lead.currentStep || 1) !== 1) return lead;
+    return {
+      ...lead,
+      nextSendAt: nextSendAt,
+      lastActivity: lead.lastActivity || 'Scheduled'
+    };
+  });
+}
+
+function replaceCampaignSequence(campaignId, sequence) {
+  const targetCampaignId = campaignId || state.selectedCampaignId || 'default';
+  state.sequence = state.sequence
+    .filter((step) => String(step.campaignId || 'default') !== targetCampaignId)
+    .concat((sequence || []).map((step, index) => ({
+      ...defaultSequenceStep(index + 1),
+      ...step,
+      campaignId: targetCampaignId,
+      step: index + 1,
+      threadMode: index === 0 ? 'new' : (step.threadMode || 'followup')
+    })));
+}
+
+function upsertCampaignState(campaign) {
+  const normalized = {
+    ...campaign,
+    automationStatus: normalizeCampaignAutomation(campaign.automationStatus),
+    stopOnReply: normalizeStopOnReply(campaign.stopOnReply)
+  };
+  const index = state.campaigns.findIndex((item) => item.campaignId === normalized.campaignId);
+  if (index >= 0) {
+    state.campaigns[index] = { ...state.campaigns[index], ...normalized };
+  } else {
+    state.campaigns.push(normalized);
+  }
+}
+
+function defaultSequenceStep(step = 1) {
+  return {
+    campaignId: state.selectedCampaignId || 'default',
+    step: step,
+    delayDays: 0,
+    delayUnit: 'days',
+    subject: '',
+    body: '',
+    messageMode: 'plain',
+    htmlBody: '',
+    scheduledAt: '',
+    threadMode: step === 1 ? 'new' : 'followup'
+  };
+}
+
+function suggestedNextSendingTime(steps) {
+  const lastStep = steps[steps.length - 1];
+  const time = lastStep && lastStep.scheduledAt ? new Date(lastStep.scheduledAt).getTime() : 0;
+  if (!Number.isFinite(time) || !time) return '';
+  return new Date(time + 24 * 60 * 60 * 1000).toISOString();
+}
+
+async function createCampaign() {
+  const name = await showTextInputDialog({
+    title: 'Create campaign',
+    label: 'Campaign name',
+    placeholder: 'New outbound campaign',
+    confirmText: 'Create campaign'
+  });
+  if (!name || !name.trim()) return;
+  const startedTab = activeTabId();
+  showNotice('Creating campaign...');
+  google.script.run
+    .withSuccessHandler((data) => {
+      state.selectedCampaignId = data.selectedCampaignId || state.selectedCampaignId;
+      applyData(data);
+      showNotice('Campaign created.');
+      setActiveTabIfStillOn(startedTab, 'sequence');
+    })
+    .withFailureHandler(showError)
+    .createCampaign(name.trim());
+}
+
+async function deleteCampaign() {
+  const campaign = currentCampaign();
+  if (!campaign || campaign.campaignId === 'default') {
+    showError('Default Campaign cannot be deleted.');
+    return;
+  }
+
+  const leadCount = new Set(state.enrollments
+    .filter((enrollment) => String(enrollment.campaignId || 'default') === campaign.campaignId)
+    .map((enrollment) => String(enrollment.leadId))).size;
+  const messageCount = state.sequence.filter((step) => String(step.campaignId || 'default') === campaign.campaignId).length;
+  const confirmed = await showConfirmDialog({
+    title: `Delete ${campaign.name || campaign.campaignId}?`,
+    message: `This removes ${messageCount} campaign message${messageCount === 1 ? '' : 's'} and unassigns or pauses ${leadCount} lead${leadCount === 1 ? '' : 's'}.`,
+    detail: 'This cannot be undone.',
+    confirmText: 'Delete campaign',
+    danger: true
+  });
+  if (!confirmed) return;
+
+  const startedTab = activeTabId();
+  showNotice('Deleting campaign...');
+  google.script.run
+    .withSuccessHandler((data) => {
+      state.selectedCampaignId = data.selectedCampaignId || 'default';
+      applyData(data);
+      showNotice('Campaign deleted.');
+      setActiveTabIfStillOn(startedTab, 'sequence');
+    })
+    .withFailureHandler(showError)
+    .deleteCampaign(campaign.campaignId);
+}
+
+async function deleteQueueLead(leadId) {
+  const lead = state.leads.find((item) => item.id === leadId);
+  if (!lead) {
+    showError('Lead not found.');
+    return;
+  }
+
+  const confirmed = await showConfirmDialog({
+    title: 'Delete queued lead?',
+    message: `Remove ${lead.email} from the send queue.`,
+    detail: 'This deletes the lead from ColdPilot.',
+    confirmText: 'Delete lead',
+    danger: true
+  });
+  if (!confirmed) return;
+
+  runFastMutation({
+    workingNotice: 'Queued lead deleted. Saving...',
+    successNotice: 'Queued lead deleted.',
+    activeTab: 'queue',
+    optimisticUpdate: () => applyOptimisticDeleteLeads([leadId]),
+    serverCall: (runner) => runner.deleteLead(leadId)
+  });
+}
+
+async function deleteLeadFromTable(leadId) {
+  const lead = state.leads.find((item) => item.id === leadId);
+  if (!lead) {
+    showError('Lead not found.');
+    return;
+  }
+
+  const label = lead.email || lead.firstName || 'this lead';
+  const confirmed = await showConfirmDialog({
+    title: 'Delete lead?',
+    message: `Remove ${label} from ColdPilot.`,
+    detail: 'This cannot be undone.',
+    confirmText: 'Delete lead',
+    danger: true
+  });
+  if (!confirmed) return;
+
+  runFastMutation({
+    workingNotice: 'Lead deleted. Saving...',
+    successNotice: 'Lead deleted.',
+    activeTab: 'leads',
+    optimisticUpdate: () => applyOptimisticDeleteLeads([leadId]),
+    serverCall: (runner) => runner.deleteLead(leadId)
+  });
+}
+
+function selectedLeadIds() {
+  return [...document.querySelectorAll('[data-lead-checkbox]:checked')].map((checkbox) => checkbox.value);
+}
+
+function applyOptimisticDeleteLeads(leadIds) {
+  const selectedIds = new Set((leadIds || []).map(String));
+  state.leads = state.leads.filter((lead) => !selectedIds.has(String(lead.id)));
+  state.enrollments = state.enrollments.filter((enrollment) => !selectedIds.has(String(enrollment.leadId)));
+}
+
+function applyOptimisticAssignCampaign(leadIds, campaignId) {
+  const selectedIds = new Set((leadIds || []).map(String));
+  const targetCampaignId = campaignId || state.selectedCampaignId || 'default';
+  const campaignName = campaignNameFor(targetCampaignId);
+  const nextSendAt = initialSendAtForCampaign(targetCampaignId, state.sequence, new Date());
+  const activeStatuses = new Set(['ready', 'waiting', 'sending', 'paused']);
+  const additions = state.leads
+    .filter((lead) => selectedIds.has(String(lead.id)))
+    .filter((lead) => !['unsubscribed', 'bounced'].includes(String(lead.status || '')))
+    .filter((lead) => !state.enrollments.some((enrollment) =>
+      String(enrollment.leadId) === String(lead.id)
+      && String(enrollment.campaignId) === String(targetCampaignId)
+      && activeStatuses.has(String(enrollment.status || ''))
+    ))
+    .map((lead) => ({
+      enrollmentId: `optimistic-${lead.id}-${targetCampaignId}`,
+      leadId: lead.id,
+      campaignId: targetCampaignId,
+      status: 'ready',
+      currentStep: 1,
+      nextSendAt: nextSendAt,
+      lastSentAt: '',
+      completedAt: '',
+      threadId: '',
+      lastActivity: `Assigned to ${campaignName}`,
+      createdAt: new Date().toISOString()
+    }));
+  state.enrollments = state.enrollments.concat(additions);
+}
+
+function mergeLeadRows(updatedLeads) {
+  const byId = new Map((updatedLeads || []).map((lead) => [String(lead.id), lead]));
+  state.leads = state.leads.map((lead) => byId.has(String(lead.id)) ? { ...lead, ...byId.get(String(lead.id)) } : lead);
+}
+
+function mergeEnrollmentRows(updatedEnrollments) {
+  const incoming = updatedEnrollments || [];
+  const incomingPairs = new Set(incoming.map((enrollment) =>
+    `${String(enrollment.leadId)}::${String(enrollment.campaignId)}`
+  ));
+  const existing = state.enrollments.filter((enrollment) => {
+    const pair = `${String(enrollment.leadId)}::${String(enrollment.campaignId)}`;
+    return !String(enrollment.enrollmentId || '').startsWith('optimistic-') || !incomingPairs.has(pair);
+  });
+  const byId = new Map(existing.map((enrollment) => [String(enrollment.enrollmentId), enrollment]));
+  incoming.forEach((enrollment) => byId.set(String(enrollment.enrollmentId), {
+    ...(byId.get(String(enrollment.enrollmentId)) || {}),
+    ...enrollment
+  }));
+  state.enrollments = Array.from(byId.values());
+}
+
+function removeSkippedOptimisticEnrollments(leadIds, campaignId) {
+  const skippedIds = new Set((leadIds || []).map(String));
+  state.enrollments = state.enrollments.filter((enrollment) => {
+    if (!String(enrollment.enrollmentId || '').startsWith('optimistic-')) return true;
+    return !skippedIds.has(String(enrollment.leadId))
+      || String(enrollment.campaignId) !== String(campaignId || 'default');
+  });
+}
+
+function initialSendAtForCampaign(campaignId, sequence, fallbackDate) {
+  const steps = campaignStepsFor(campaignId, sequence);
+  const firstStep = steps.find((step) => Number(step.step || 1) === 1) || steps[0];
+  if (!firstStep) return fallbackDate.toISOString();
+  return nextSendAtFromStep(fallbackDate, firstStep);
+}
+
+function campaignStepsFor(campaignId, sequence = state.sequence) {
+  const targetCampaignId = String(campaignId || 'default');
+  return (sequence || [])
+    .filter((step) => String(step.campaignId || 'default') === targetCampaignId)
+    .sort((left, right) => Number(left.step || 1) - Number(right.step || 1));
+}
+
+function nextSendAtFromStep(date, step) {
+  const scheduledAt = normalizedIsoDate(step.scheduledAt);
+  if (scheduledAt) return scheduledAt;
+
+  const nextDate = new Date(date.getTime());
+  const amount = Number(step.delayDays || 0);
+  if (String(step.delayUnit || 'days') === 'minutes') {
+    nextDate.setUTCMinutes(nextDate.getUTCMinutes() + amount);
+  } else {
+    nextDate.setUTCDate(nextDate.getUTCDate() + amount);
+  }
+  return nextDate.toISOString();
+}
+
+function normalizedIsoDate(value) {
+  if (!value) return '';
+  const date = new Date(value);
+  return Number.isFinite(date.getTime()) ? date.toISOString() : '';
+}
+
+function assignSelectedCampaign() {
+  const leadIds = selectedLeadIds().filter((leadId) => {
+    const lead = state.leads.find((item) => item.id === leadId);
+    return lead && canAssignLead(lead);
+  });
+  const campaignId = document.querySelector('#lead-campaign-select')?.value || state.selectedCampaignId || 'default';
+  if (!leadIds.length) {
+    showError('Select at least one eligible lead.');
+    return;
+  }
+
+  runFastMutation({
+    workingNotice: `Assigned ${leadIds.length} lead${leadIds.length === 1 ? '' : 's'}. Saving...`,
+    successNotice: 'Campaign assigned.',
+    activeTab: 'leads',
+    optimisticUpdate: () => applyOptimisticAssignCampaign(leadIds, campaignId),
+    serverCall: (runner) => runner.assignCampaignToLeads(leadIds, campaignId)
+  });
+}
+
+async function deleteSelectedLeads() {
+  const leadIds = selectedLeadIds();
+  if (!leadIds.length) {
+    showError('Select at least one lead.');
+    return;
+  }
+
+  const confirmed = await showConfirmDialog({
+    title: `Delete ${leadIds.length} selected lead${leadIds.length === 1 ? '' : 's'}?`,
+    message: 'Remove the selected leads from ColdPilot.',
+    detail: 'This cannot be undone.',
+    confirmText: 'Delete selected',
+    danger: true
+  });
+  if (!confirmed) return;
+
+  runFastMutation({
+    workingNotice: `Deleted ${leadIds.length} selected lead${leadIds.length === 1 ? '' : 's'}. Saving...`,
+    successNotice: 'Selected leads deleted.',
+    activeTab: 'leads',
+    optimisticUpdate: () => applyOptimisticDeleteLeads(leadIds),
+    serverCall: (runner) => runner.deleteLeads(leadIds)
+  });
+}
+
+function saveSettings() {
+  const settings = {
+    includeUnsubscribeFooter: document.querySelector('#include-unsubscribe-footer')?.checked ? 'true' : 'false',
+    unsubscribeBaseUrl: document.querySelector('#unsubscribe-base-url')?.value || ''
+  };
+  runFastMutation({
+    workingNotice: 'Settings saved. Syncing...',
+    successNotice: 'Settings saved.',
+    activeTab: 'settings',
+    optimisticUpdate: () => {
+      state.settings = { ...state.settings, ...settings };
+    },
+    serverCall: (runner) => runner.saveSettings(settings)
+  });
+}
+
+function setActiveTab(tab) {
+  document.querySelectorAll('.nav-item').forEach((button) => {
+    button.classList.toggle('active', button.dataset.tab === tab);
+  });
+  document.querySelectorAll('.tab-panel').forEach((panel) => {
+    panel.classList.toggle('active', panel.id === `tab-${tab}`);
+  });
+}
+
+function render(options = {}) {
+  renderDashboard();
+  renderLeads();
+  if (options.forceSequence || !hasUnsavedCampaignDraft()) renderSequence();
+  renderQueue();
+  renderSettings();
+}
+
+function renderDashboard() {
+  const movementLeads = recentLeadMovement();
+  panels.dashboard.innerHTML = `
+    <div class="metric-grid">
+      ${metric('Due today', state.stats.dueToday)}
+      ${metric('Sent today', state.stats.sent)}
+      ${metric('Replies total', state.stats.replies)}
+      ${metric('Done/paused', state.stats.paused)}
+    </div>
+    <div class="dashboard-grid">
+      <div class="panel">
+        <h2>Last 24 hours</h2>
+        ${leadTable(movementLeads, true)}
+      </div>
+      <div class="panel">
+        <h2>Sender</h2>
+        <p>${escapeHtml(state.currentUser)}</p>
+        <p class="muted">Daily cap: ${escapeHtml(state.settings.dailyCap || 25)}</p>
+        <p class="muted">Auto sync: every minute while this app is open</p>
+      </div>
+    </div>
+    <div class="panel analytics-panel">
+      <h2>Campaign analytics</h2>
+      ${campaignAnalyticsTable()}
+    </div>
+  `;
+}
+
+function renderLeads() {
+  const grouped = {
+    new: sortLeadsForBox(state.leads.filter((lead) => leadBucketFor(lead) === 'new')),
+    active: sortLeadsForBox(state.leads.filter((lead) => leadBucketFor(lead) === 'active')),
+    done: sortLeadsForBox(state.leads.filter((lead) => leadBucketFor(lead) === 'done'))
+  };
+  panels.leads.innerHTML = `
+    <div class="panel lead-assignment-toolbar">
+      <div class="section-head">
+        <h2>Lead campaigns</h2>
+        <span class="lead-tools">
+          <label class="check-label"><input id="select-all-leads" type="checkbox"> Select all eligible</label>
+          <select id="lead-campaign-select" class="input-like compact-select">${campaignOptions(state.selectedCampaignId)}</select>
+          <button id="assign-campaign" type="button">Add to campaign</button>
+          <button id="delete-selected-leads" class="danger-button" type="button">Delete selected</button>
+        </span>
+      </div>
+      <p class="muted">A lead can participate in several campaigns at the same time. Unsubscribed and bounced leads stay protected.</p>
+    </div>
+    <div class="lead-box-grid">
+      ${renderLeadBox('new', 'New', grouped.new)}
+      ${renderLeadBox('active', 'Active', grouped.active)}
+      ${renderLeadBox('done', 'Done', grouped.done)}
+    </div>
+  `;
+}
+
+function renderLeadBox(bucket, title, leads) {
+  const hiddenCount = Math.max(0, leads.length - 3);
+  return `
+    <section class="lead-box" data-lead-box="${escapeHtml(bucket)}">
+      <div class="lead-box-head">
+        <div>
+          <h2>${escapeHtml(title)}</h2>
+          <span class="muted">${escapeHtml(leads.length)} lead${leads.length === 1 ? '' : 's'}</span>
+        </div>
+        <div class="lead-box-controls">
+          <button class="icon-button" data-scroll-lead-box="${escapeHtml(bucket)}:-1" type="button" title="Previous lead" aria-label="Previous lead">&#8593;</button>
+          <button class="icon-button" data-scroll-lead-box="${escapeHtml(bucket)}:1" type="button" title="Next lead" aria-label="Next lead">&#8595;</button>
+        </div>
+      </div>
+      <div class="lead-box-list" data-lead-box-scroll="${escapeHtml(bucket)}" tabindex="0">
+        ${leads.map((lead) => renderLeadCard(lead, bucket)).join('') || `<p class="lead-box-empty">No ${escapeHtml(title.toLowerCase())} leads.</p>`}
+      </div>
+      ${hiddenCount ? `<p class="lead-box-more">+${escapeHtml(hiddenCount)} more</p>` : ''}
+    </section>
+  `;
+}
+
+function renderLeadCard(lead, bucket) {
+  const history = enrollmentsForLead(lead.id);
+  const latest = history[0];
+  const historyCount = history.length;
+  const assignable = canAssignLead(lead);
+  const campaignPhase = latest ? leadCampaignPhase(latest) : '';
+  const campaignSummary = latest
+    ? `
+      <span>${escapeHtml(campaignNameFor(latest.campaignId))}</span>
+      ${historyCount > 1 ? `<button class="history-button" data-campaign-history="${escapeHtml(lead.id)}" type="button">+${escapeHtml(historyCount - 1)} campaigns</button>` : ''}
+      <span class="lead-card-phase">${escapeHtml(campaignPhase)}</span>
+    `
+    : '<span class="muted">Not used in a campaign yet</span>';
+  const status = bucket === 'new' ? 'new' : aggregateLeadStatus(lead);
+
+  return `
+    <article class="lead-card" data-lead-card="${escapeHtml(lead.id)}">
+      <div class="lead-card-select">
+        <input data-lead-checkbox type="checkbox" value="${escapeHtml(lead.id)}" ${assignable ? '' : 'disabled'} aria-label="Select ${escapeHtml(lead.email || lead.firstName || 'lead')}">
+      </div>
+      <div class="lead-card-main">
+        <strong>${escapeHtml(lead.firstName || lead.email || 'Unnamed lead')}</strong>
+        <span class="muted">${escapeHtml(lead.email)}</span>
+        <span>${escapeHtml(lead.company || '')}</span>
+        <div class="lead-card-campaigns">${campaignSummary}</div>
+      </div>
+      <div class="lead-card-side">
+        <span class="status ${statusClassFor(status)}">${escapeHtml(status)}</span>
+        <button class="danger-button compact-button" data-delete-lead="${escapeHtml(lead.id)}" type="button">Delete</button>
+      </div>
+    </article>
+  `;
+}
+
+function leadCampaignPhase(enrollment) {
+  const step = Math.max(1, Number(enrollment.currentStep || 1));
+  const status = String(enrollment.status || 'ready');
+  const activity = String(enrollment.lastActivity || '').trim();
+  const importantActivity = /^(Send failed|Skipped|Paused|Retrying|Sending)/i.test(activity);
+  let detail = activity;
+
+  if (!importantActivity && status === 'ready') detail = `Queued · ${nextSendLabel(enrollment)}`;
+  if (!importantActivity && status === 'waiting') detail = `Waiting · ${nextSendLabel(enrollment)}`;
+  if (!detail && status === 'sending') detail = 'Sending through Gmail';
+  if (!detail) detail = status;
+  return `Message ${step} · ${detail}`;
+}
+
+function enrollmentsForLead(leadId) {
+  return state.enrollments
+    .filter((enrollment) => String(enrollment.leadId) === String(leadId))
+    .sort((left, right) => enrollmentActivityTime(right) - enrollmentActivityTime(left));
+}
+
+function enrollmentActivityTime(enrollment) {
+  const value = enrollment.completedAt || enrollment.lastSentAt || enrollment.createdAt || enrollment.nextSendAt || '';
+  const time = value ? new Date(value).getTime() : 0;
+  return Number.isFinite(time) ? time : 0;
+}
+
+function leadBucketFor(lead) {
+  const enrollments = enrollmentsForLead(lead.id);
+  if (!enrollments.length) {
+    return ['unsubscribed', 'bounced'].includes(String(lead.status || '')) ? 'done' : 'new';
+  }
+  return enrollments.some((enrollment) => ['ready', 'waiting', 'sending', 'paused'].includes(String(enrollment.status || '')))
+    ? 'active'
+    : 'done';
+}
+
+function aggregateLeadStatus(lead) {
+  const enrollments = enrollmentsForLead(lead.id);
+  const priority = ['sending', 'waiting', 'ready', 'paused', 'replied', 'unsubscribed', 'bounced', 'done'];
+  return priority.find((status) => enrollments.some((enrollment) => enrollment.status === status)) || String(lead.status || 'done');
+}
+
+function canAssignLead(lead) {
+  const statuses = enrollmentsForLead(lead.id).map((enrollment) => String(enrollment.status || ''));
+  return !['unsubscribed', 'bounced'].includes(String(lead.status || ''))
+    && !statuses.some((status) => status === 'unsubscribed' || status === 'bounced');
+}
+
+function sortLeadsForBox(leads) {
+  return leads.slice().sort((left, right) => {
+    const rightTime = enrollmentActivityTime(enrollmentsForLead(right.id)[0] || right);
+    const leftTime = enrollmentActivityTime(enrollmentsForLead(left.id)[0] || left);
+    return rightTime - leftTime;
+  });
+}
+
+function scrollLeadBox(bucket, direction) {
+  const list = document.querySelector(`[data-lead-box-scroll="${bucket}"]`);
+  if (!list) return;
+  const card = list.querySelector('.lead-card');
+  const distance = card ? card.offsetHeight + 12 : list.clientHeight;
+  list.scrollBy({ top: Number(direction || 1) * distance, behavior: 'smooth' });
+}
+
+function showCampaignHistoryDialog(leadId) {
+  const lead = state.leads.find((item) => String(item.id) === String(leadId));
+  if (!lead) return;
+  const history = enrollmentsForLead(leadId)
+    .map((enrollment) => `${campaignNameFor(enrollment.campaignId)} (${enrollment.status})`)
+    .join(', ');
+  showAppDialog({
+    type: 'confirm',
+    title: `${lead.firstName || lead.email || 'Lead'} campaigns`,
+    message: history || 'Not used in a campaign yet',
+    cancelText: 'Close',
+    confirmText: 'Close'
+  });
+}
+
+function renderSequence() {
+  const selectedCampaign = currentCampaign();
+  const campaignSteps = state.sequence
+    .filter((step) => String(step.campaignId || 'default') === state.selectedCampaignId)
+    .sort((left, right) => Number(left.step) - Number(right.step));
+  const steps = normalizeSequenceSteps(campaignSteps.length ? campaignSteps : [defaultSequenceStep(1)]);
+
+  panels.sequence.innerHTML = `
+    <div class="campaign-list">
+      ${campaignCards()}
+    </div>
+    <div class="panel">
+      <div class="campaign-toolbar">
+        <label>Campaign
+          <select id="campaign-select" class="input-like">${campaignOptions(state.selectedCampaignId)}</select>
+        </label>
+        <label>Name
+          <input id="campaign-name" class="input-like" value="${escapeHtml(selectedCampaign.name || '')}">
+        </label>
+        <label>Automation
+          <select id="campaign-automation-select" class="input-like">${automationOptions(selectedCampaign.automationStatus)}</select>
+        </label>
+        <div class="campaign-reply-policy">
+          <label class="check-label">
+            <input id="campaign-stop-on-reply" type="checkbox" ${normalizeStopOnReply(selectedCampaign.stopOnReply) ? 'checked' : ''}>
+            Stop sequence when a lead replies
+          </label>
+          <span class="muted">When off, replies are recorded but scheduled messages continue. Unsubscribes and bounces always stop.</span>
+        </div>
+        <button id="create-campaign" type="button">Create campaign</button>
+        <button id="delete-campaign" class="danger-button" type="button" ${selectedCampaign.campaignId === 'default' ? 'disabled' : ''}>Delete campaign</button>
+        <button id="add-sequence-step" type="button">Add message</button>
+        <button id="save-sequence" type="button">Save campaign</button>
+      </div>
+    </div>
+    <div class="sequence-grid">
+      ${steps.map((step) => `
+        <article class="step-card" data-step="${escapeHtml(step.step)}">
+          <div class="step-card-head">
+            <p class="step-meta">Message ${escapeHtml(step.step)} · ${escapeHtml(selectedCampaign.name || 'Campaign')}</p>
+            <div class="step-actions">
+              <button class="compact-button" data-preview-step="${escapeHtml(step.step)}" type="button">Preview</button>
+              <button class="danger-button compact-button" data-delete-sequence-step="${escapeHtml(step.step)}" type="button" ${steps.length === 1 ? 'disabled' : ''}>Remove</button>
+            </div>
+          </div>
+          <input data-field="delayDays" type="hidden" value="${escapeHtml(step.delayDays || 0)}">
+          <input data-field="delayUnit" type="hidden" value="${escapeHtml(step.delayUnit || 'days')}">
+          <label>Sending time
+            <input class="input-like" data-field="scheduledAt" type="datetime-local" value="${escapeHtml(isoToDatetimeLocal(step.scheduledAt))}">
+          </label>
+          <label>Thread behavior
+            <select class="input-like" data-field="threadMode" ${Number(step.step) === 1 ? 'disabled' : ''}>
+              <option value="new" ${String(step.threadMode || 'new') === 'new' ? 'selected' : ''}>Start new thread</option>
+              <option value="followup" ${String(step.threadMode || 'followup') === 'followup' ? 'selected' : ''}>Follow up in same thread</option>
+            </select>
+          </label>
+          <p class="muted step-help">${Number(step.step) === 1 ? 'The first message always starts a new Gmail thread.' : 'Use follow-up for the same conversation, or start a new thread for a fresh campaign-style email.'}</p>
+          <label>Subject
+            <input class="input-like" data-field="subject" value="${escapeHtml(step.subject)}">
+          </label>
+          <label>Email type
+            <select class="input-like" data-field="messageMode">
+              <option value="plain" ${String(step.messageMode || 'plain') === 'plain' ? 'selected' : ''}>Plain text</option>
+              <option value="html" ${String(step.messageMode || 'plain') === 'html' ? 'selected' : ''}>HTML email</option>
+            </select>
+          </label>
+          <label><span data-body-label>${String(step.messageMode || 'plain') === 'html' ? 'Plain text fallback' : 'Message'}</span>
+            <textarea data-field="body">${escapeHtml(step.body)}</textarea>
+          </label>
+          <div class="message-html-fields" data-html-fields ${String(step.messageMode || 'plain') === 'html' ? '' : 'hidden'}>
+            <label>HTML body
+              <textarea class="html-editor" data-field="htmlBody" placeholder="<div style=&quot;font-family:Arial&quot;>Hi {{firstName}}</div>">${escapeHtml(step.htmlBody || '')}</textarea>
+            </label>
+          </div>
+        </article>
+      `).join('')}
+    </div>
+  `;
+}
+
+function normalizeSequenceSteps(steps) {
+  return steps.map((step, index) => ({
+    ...defaultSequenceStep(index + 1),
+    ...step,
+    step: index + 1,
+    threadMode: index === 0 ? 'new' : (step.threadMode || 'followup')
+  }));
+}
+
+function renderQueue() {
+  if (!panels.queue) return;
+  const now = Date.now();
+  const leadById = new Map(state.leads.map((lead) => [String(lead.id), lead]));
+  const queue = state.enrollments
+    .map((enrollment) => ({ enrollment, lead: leadById.get(String(enrollment.leadId)) }))
+    .filter((item) => item.lead)
+    .filter((item) => isQueueEligible(item.enrollment, now))
+    .sort((left, right) => nextSendTimeFor(left.enrollment) - nextSendTimeFor(right.enrollment))
+    .slice(0, Number(state.settings.dailyCap || 25));
+  const dueCount = queue.filter(({ enrollment }) => !enrollment.nextSendAt || nextSendTimeFor(enrollment) <= now).length;
+  const upcomingCount = queue.length - dueCount;
+  panels.queue.innerHTML = `
+    <div class="panel">
+      <div class="section-head">
+        <div>
+          <h2>Send queue</h2>
+          <span class="muted">${escapeHtml(dueCount)} due now · ${escapeHtml(upcomingCount)} upcoming</span>
+        </div>
+        <span>
+          <input id="batch-limit" class="input-like" type="number" min="1" max="150" value="${escapeHtml(state.settings.dailyCap || 25)}" style="width: 86px;">
+          <button id="send-batch" type="button" ${dueCount ? '' : 'disabled'}>Send due now</button>
+        </span>
+      </div>
+      <div class="queue-list">
+        ${queue.map(({ enrollment, lead }) => `
+          <article class="queue-item">
+            <div>
+              <strong>${escapeHtml(lead.firstName)} at ${escapeHtml(lead.company)}</strong>
+              <span class="muted">${escapeHtml(lead.email)} · Message ${escapeHtml(enrollment.currentStep)} · ${escapeHtml(enrollment.status)} · ${escapeHtml(campaignNameFor(enrollment.campaignId))}</span>
+              <span class="muted">Next send: ${escapeHtml(nextSendLabel(enrollment, now))}</span>
+              <span>${escapeHtml(lead.intro)}</span>
+            </div>
+            <button class="danger-button compact-button" data-delete-queue-lead="${escapeHtml(lead.id)}" type="button">Delete</button>
+          </article>
+        `).join('') || '<p class="muted">No leads due.</p>'}
+      </div>
+    </div>
+  `;
+}
+
+function recentLeadMovement() {
+  const since = Date.now() - 24 * 60 * 60 * 1000;
+  const leadById = new Map(state.leads.map((lead) => [String(lead.id), lead]));
+  return state.enrollments
+    .filter((enrollment) => isAssignedCampaign(enrollment.campaignId))
+    .filter((enrollment) => activityTimeFor(enrollment) >= since)
+    .sort((left, right) => activityTimeFor(right) - activityTimeFor(left))
+    .map((enrollment) => {
+      const lead = leadById.get(String(enrollment.leadId));
+      return lead ? { ...lead, ...enrollment, id: lead.id } : null;
+    })
+    .filter(Boolean);
+}
+
+function activityTimeFor(lead) {
+  if (/^Imported\b/i.test(String(lead.lastActivity || ''))) return 0;
+  const value = lead.completedAt || lead.lastSentAt || '';
+  const time = value ? new Date(value).getTime() : 0;
+  return Number.isFinite(time) ? time : 0;
+}
+
+function isQueueEligible(enrollment, now = Date.now()) {
+  if (!isSendableLead(enrollment)) return false;
+  return !enrollment.nextSendAt || nextSendTimeFor(enrollment) <= now + QUEUE_LOOKAHEAD_MS;
+}
+
+function isSendableLead(enrollment) {
+  if (!(enrollment.status === 'ready' || enrollment.status === 'waiting')) return false;
+  return isAssignedCampaign(enrollment.campaignId);
+}
+
+function nextSendTimeFor(lead) {
+  if (!lead.nextSendAt) return 0;
+  const time = new Date(lead.nextSendAt).getTime();
+  return Number.isFinite(time) ? time : 0;
+}
+
+function nextSendLabel(lead, now = Date.now()) {
+  const time = nextSendTimeFor(lead);
+  if (!time || time <= now) return 'Due now';
+  return `${formatDateTime(time)} · in ${formatCountdown(time - now)}`;
+}
+
+function formatDateTime(time) {
+  return new Date(time).toLocaleString(undefined, {
+    month: 'short',
+    day: 'numeric',
+    hour: 'numeric',
+    minute: '2-digit'
+  });
+}
+
+function formatCountdown(milliseconds) {
+  const totalMinutes = Math.max(0, Math.ceil(milliseconds / 60000));
+  const days = Math.floor(totalMinutes / (24 * 60));
+  const hours = Math.floor((totalMinutes % (24 * 60)) / 60);
+  const minutes = totalMinutes % 60;
+  if (days) return `${days}d ${hours}h`;
+  if (hours) return `${hours}h ${minutes}m`;
+  return `${minutes}m`;
+}
+
+function isoToDatetimeLocal(value) {
+  if (!value) return '';
+  const date = new Date(value);
+  if (!Number.isFinite(date.getTime())) return '';
+  const localDate = new Date(date.getTime() - date.getTimezoneOffset() * 60000);
+  return localDate.toISOString().slice(0, 16);
+}
+
+function datetimeLocalToIso(value) {
+  if (!value) return '';
+  const date = new Date(value);
+  return Number.isFinite(date.getTime()) ? date.toISOString() : '';
+}
+
+function isActiveLead(lead) {
+  return ['ready', 'waiting', 'sending', 'sent'].includes(String(lead.status || ''));
+}
+
+function isArchivedLead(lead) {
+  return !isActiveLead(lead);
+}
+
+function renderSettings() {
+  const engineText = state.triggerStatus.installed ? 'Active for automatic campaigns' : 'Ready when an Automatic campaign is saved';
+  panels.settings.innerHTML = `
+    <div class="settings-grid">
+      <article class="sender-card">
+        <h3>Current sender</h3>
+        <p>${escapeHtml(state.currentUser)}</p>
+        <p class="muted">Emails send from whichever Google account opens the web app.</p>
+      </article>
+      <article class="sender-card">
+        <h3>Automation engine</h3>
+        <p>${escapeHtml(engineText)}</p>
+        <p class="muted">Automatic campaigns prepare their own recurring checks. No customer setup is needed.</p>
+      </article>
+      <article class="sender-card">
+        <h3>Unsubscribe links</h3>
+        <label class="check-label"><input id="include-unsubscribe-footer" type="checkbox" ${String(state.settings.includeUnsubscribeFooter || 'true') !== 'false' ? 'checked' : ''}> Add unsubscribe footer to every email</label>
+        <label>Public unsubscribe URL
+          <input id="unsubscribe-base-url" class="input-like" value="${escapeHtml(state.settings.unsubscribeBaseUrl || '')}" placeholder="https://script.google.com/macros/s/.../exec or AKfy...">
+        </label>
+        <p class="muted">When enabled, ColdPilot adds the unsubscribe footer to every campaign message. Paste the full public deployment URL or just its AKfy deployment ID.</p>
+        <button id="save-settings" type="button">Save settings</button>
+      </article>
+      <article class="sender-card">
+        <h3>Last heartbeat</h3>
+        <p>${escapeHtml(state.settings.lastHeartbeatAt || 'Not run yet')}</p>
+        <p class="muted">${escapeHtml(state.settings.lastHeartbeatError || 'No background error recorded')}</p>
+      </article>
+    </div>
+  `;
+}
+
+function parseCsvImport(csvText) {
+  const rows = parseCsv(csvText.trim()).filter((row) => row.some(Boolean));
+  if (!rows.length) return { leads: [], headers: [], emailHeader: '' };
+  const originalHeaders = rows[0].map((header) => String(header || '').trim());
+  const headers = originalHeaders.map(normalizeCsvHeader);
+  const emailHeaderIndex = headers.findIndex((header) =>
+    ['email', 'emailaddress', 'emailid', 'mail', 'workemail', 'businessemail'].includes(header)
+  );
+  const hasHeader = emailHeaderIndex >= 0;
+  const dataRows = hasHeader ? rows.slice(1) : rows;
+  const leads = dataRows.map((row) => {
+    if (!hasHeader) return leadFromHeaderlessRow(row);
+    const record = Object.fromEntries(headers.map((header, index) => [header, row[index] || '']));
+    const attributes = Object.fromEntries(originalHeaders
+      .map((header, index) => [header, row[index] || ''])
+      .filter(([header]) => Boolean(header)));
+    return {
+      email: pickCsvField(record, ['email', 'emailaddress', 'emailid', 'mail', 'workemail', 'businessemail']),
+      firstName: pickCsvField(record, ['firstname', 'first', 'name', 'fullname']),
+      company: pickCsvField(record, ['company', 'organization', 'organisation', 'business']),
+      intro: pickCsvField(record, ['intro', 'customintro', 'personalization', 'note']),
+      campaignId: pickCsvField(record, ['campaignid']),
+      campaign: pickCsvField(record, ['campaign']),
+      attributes: attributes
+    };
+  }).filter((lead) => lead.email);
+  return {
+    leads: leads,
+    headers: hasHeader ? originalHeaders.filter(Boolean) : [],
+    emailHeader: hasHeader ? originalHeaders[emailHeaderIndex] : ''
+  };
+}
+
+function parseCsvLeads(csvText) {
+  return parseCsvImport(csvText).leads;
+}
+
+function csvImportPreview(importData) {
+  const count = importData.leads.length;
+  const emailDetail = importData.emailHeader
+    ? `Email column: ${importData.emailHeader}.`
+    : 'Email addresses detected from each row.';
+  const variables = (importData.headers || [])
+    .map((header) => `{{${header}}}`);
+  const variableDetail = variables.length
+    ? ` Available variables: ${variables.join(', ')}.`
+    : '';
+  return `${count} ${count === 1 ? 'lead' : 'leads'}. ${emailDetail}${variableDetail}`;
+}
+
+function normalizeCsvHeader(header) {
+  return header.trim().toLowerCase().replace(/[^a-z0-9]/g, '');
+}
+
+function pickCsvField(record, keys) {
+  for (const key of keys) {
+    if (record[key]) return record[key];
+  }
+  return '';
+}
+
+function leadFromHeaderlessRow(row) {
+  const emailIndex = row.findIndex((cell) => extractEmail(cell));
+  if (emailIndex < 0) return { email: '' };
+  if (emailIndex === 0) {
+    return {
+      email: extractEmail(row[emailIndex]),
+      firstName: row[1] || '',
+      company: row[2] || '',
+      intro: row.slice(3).filter(Boolean).join(' '),
+      campaignId: '',
+      campaign: ''
+    };
+  }
+  return {
+    email: extractEmail(row[emailIndex]),
+    firstName: row[0] || '',
+    company: row[emailIndex + 1] || '',
+    intro: row.slice(emailIndex + 2).filter(Boolean).join(' '),
+    campaignId: '',
+    campaign: ''
+  };
+}
+
+function extractEmail(value) {
+  const match = String(value || '').toLowerCase().match(/[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}/);
+  return match ? match[0] : '';
+}
+
+function parseCsv(csvText) {
+  const rows = [];
+  let row = [];
+  let value = '';
+  let quoted = false;
+
+  for (let index = 0; index < csvText.length; index += 1) {
+    const char = csvText[index];
+    const next = csvText[index + 1];
+    if (char === '"' && quoted && next === '"') {
+      value += '"';
+      index += 1;
+    } else if (char === '"') {
+      quoted = !quoted;
+    } else if (char === ',' && !quoted) {
+      row.push(value.trim());
+      value = '';
+    } else if ((char === '\n' || char === '\r') && !quoted) {
+      if (char === '\r' && next === '\n') index += 1;
+      row.push(value.trim());
+      rows.push(row);
+      row = [];
+      value = '';
+    } else {
+      value += char;
+    }
+  }
+
+  row.push(value.trim());
+  rows.push(row);
+  return rows;
+}
+
+function metric(label, value) {
+  return `
+    <article class="metric">
+      <span>${label}</span>
+      <strong>${value}</strong>
+    </article>
+  `;
+}
+
+function campaignAnalyticsTable() {
+  const stats = state.campaignStats || [];
+  return `
+    <div class="table-wrap">
+      <table class="analytics-table">
+        <thead>
+          <tr>
+            <th>Campaign</th>
+            <th>Leads</th>
+            <th>Ready</th>
+            <th>Waiting</th>
+            <th>Sent</th>
+            <th>Replies</th>
+            <th>Unsubscribed</th>
+            <th>Bounced</th>
+            <th>Done</th>
+            <th>Reply rate</th>
+          </tr>
+        </thead>
+        <tbody>
+          ${stats.map((campaign) => `
+            <tr>
+              <td>${escapeHtml(campaign.name || campaign.campaignId)}</td>
+              <td>${escapeHtml(campaign.leads || 0)}</td>
+              <td>${escapeHtml(campaign.ready || 0)}</td>
+              <td>${escapeHtml(campaign.waiting || 0)}</td>
+              <td>${escapeHtml(campaign.sentTotal || 0)} <span class="muted">(${escapeHtml(campaign.sentToday || 0)} today)</span></td>
+              <td>${escapeHtml(campaign.replies || 0)}</td>
+              <td>${escapeHtml(campaign.unsubscribed || 0)}</td>
+              <td>${escapeHtml(campaign.bounced || 0)}</td>
+              <td>${escapeHtml(campaign.done || 0)}</td>
+              <td>${escapeHtml(campaign.replyRate || 0)}%</td>
+            </tr>
+          `).join('') || '<tr><td colspan="10">No campaign data yet.</td></tr>'}
+        </tbody>
+      </table>
+    </div>
+  `;
+}
+
+function leadTable(leads, compact = false, selectable = false) {
+  const baseColumns = compact ? 6 : 8;
+  const colspan = baseColumns + (selectable ? 1 : 0);
+  return `
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            ${selectable ? '<th></th>' : ''}
+            <th>Name</th>
+            <th>Email</th>
+            <th>Company</th>
+            <th>Campaign</th>
+            <th>Message</th>
+            <th>Status</th>
+            ${compact ? '' : '<th>Activity</th>'}
+            ${compact ? '' : '<th>Actions</th>'}
+          </tr>
+        </thead>
+        <tbody>
+          ${leads.map((lead) => `
+            <tr>
+              ${selectable ? `<td class="checkbox-cell"><input data-lead-checkbox type="checkbox" value="${escapeHtml(lead.id)}"></td>` : ''}
+              <td>${escapeHtml(lead.firstName)}</td>
+              <td>${escapeHtml(lead.email)}</td>
+              <td>${escapeHtml(lead.company)}</td>
+              <td>${escapeHtml(campaignNameFor(lead.campaignId))}</td>
+              <td>${escapeHtml(lead.currentStep)}</td>
+              <td><span class="status ${statusClassFor(lead.status)}">${escapeHtml(lead.status)}</span></td>
+              ${compact ? '' : `<td>${escapeHtml(lead.lastActivity)}</td>`}
+              ${compact ? '' : `<td><button class="danger-button compact-button" data-delete-lead="${escapeHtml(lead.id)}" type="button">Delete</button></td>`}
+            </tr>
+          `).join('') || `<tr><td colspan="${colspan}">No leads yet. Import a CSV.</td></tr>`}
+        </tbody>
+      </table>
+    </div>
+  `;
+}
+
+function statusClassFor(status) {
+  const classes = {
+    ready: 'status-ready',
+    sending: 'status-sending',
+    sent: 'status-sent',
+    waiting: 'status-sent',
+    replied: 'status-replied',
+    done: 'status-paused',
+    paused: 'status-paused',
+    unsubscribed: 'status-unsubscribed',
+    bounced: 'status-bounced'
+  };
+  return classes[status] || 'status-paused';
+}
+
+function currentCampaign() {
+  return state.campaigns.find((campaign) => campaign.campaignId === state.selectedCampaignId) || state.campaigns[0] || {
+    campaignId: 'default',
+    name: 'Default Campaign',
+    automationStatus: 'manual',
+    stopOnReply: true
+  };
+}
+
+function campaignNameFor(campaignId) {
+  if (!campaignId || campaignId === 'unassigned') return 'Unassigned';
+  const campaign = state.campaigns.find((item) => item.campaignId === (campaignId || 'default'));
+  return campaign ? campaign.name : 'Default Campaign';
+}
+
+function campaignOptions(selectedId) {
+  return state.campaigns.map((campaign) => `
+    <option value="${escapeHtml(campaign.campaignId)}" ${campaign.campaignId === selectedId ? 'selected' : ''}>${escapeHtml(campaign.name || campaign.campaignId)}</option>
+  `).join('');
+}
+
+function automationOptions(selectedStatus) {
+  const selected = normalizeCampaignAutomation(selectedStatus);
+  return [
+    ['manual', 'Manual'],
+    ['automatic', 'Automatic'],
+    ['paused', 'Paused']
+  ].map(([value, label]) => `
+    <option value="${value}" ${value === selected ? 'selected' : ''}>${label}</option>
+  `).join('');
+}
+
+function automationLabel(status) {
+  const labels = {
+    manual: 'Manual',
+    automatic: 'Automatic',
+    paused: 'Paused'
+  };
+  return labels[normalizeCampaignAutomation(status)];
+}
+
+function normalizeCampaignAutomation(value) {
+  const normalized = String(value || '').toLowerCase();
+  if (normalized === 'automatic') return 'automatic';
+  if (normalized === 'paused') return 'paused';
+  return 'manual';
+}
+
+function normalizeStopOnReply(value) {
+  return !['false', 'no', '0', 'off'].includes(String(value == null ? '' : value).toLowerCase());
+}
+
+function previewHtml(step) {
+  const html = String(step.messageMode || 'plain') === 'html' && step.htmlBody
+    ? step.htmlBody
+    : escapeHtml(step.body || '').replaceAll('\n', '<br>');
+  return renderPreviewTemplate(html);
+}
+
+function previewSequenceStep(stepNumber) {
+  const card = [...document.querySelectorAll('.step-card')]
+    .find((item) => String(item.dataset.step) === String(stepNumber));
+  if (!card) {
+    showError('Message preview is not available. Refresh and try again.');
+    return;
+  }
+
+  const step = sequenceStepFromCard(card);
+  showPreviewDialog({
+    title: `Preview message ${step.step}`,
+    subject: step.subject || '(no subject)',
+    html: previewHtml(step)
+  });
+}
+
+function sequenceStepFromCard(card) {
+  const cards = [...document.querySelectorAll('.step-card')];
+  const index = Math.max(0, cards.indexOf(card));
+  return {
+    ...defaultSequenceStep(index + 1),
+    step: Number(card.dataset.step || index + 1),
+    delayDays: Number(fieldValue(card, 'delayDays', 0)),
+    subject: fieldValue(card, 'subject'),
+    body: fieldValue(card, 'body'),
+    delayUnit: fieldValue(card, 'delayUnit', 'days'),
+    messageMode: fieldValue(card, 'messageMode', 'plain'),
+    htmlBody: fieldValue(card, 'htmlBody'),
+    scheduledAt: datetimeLocalToIso(fieldValue(card, 'scheduledAt')),
+    threadMode: index === 0 ? 'new' : fieldValue(card, 'threadMode', 'followup')
+  };
+}
+
+function updateMessageModeFields(card) {
+  if (!card) return;
+  const isHtml = fieldValue(card, 'messageMode', 'plain') === 'html';
+  const htmlFields = card.querySelector('[data-html-fields]');
+  const bodyLabel = card.querySelector('[data-body-label]');
+  if (htmlFields) htmlFields.hidden = !isHtml;
+  if (bodyLabel) bodyLabel.textContent = isHtml ? 'Plain text fallback' : 'Message';
+}
+
+function renderPreviewTemplate(template) {
+  return String(template || '')
+    .replaceAll('{{firstName}}', 'Alex')
+    .replaceAll('{{company}}', 'Acme')
+    .replaceAll('{{intro}}', 'Loved your recent launch');
+}
+
+function campaignCards() {
+  const counts = campaignCounts();
+  return state.campaigns.map((campaign) => {
+    const isActive = campaign.campaignId === state.selectedCampaignId;
+    const count = counts[campaign.campaignId] || 0;
+    const stats = campaignStatsFor(campaign.campaignId);
+    const stops = Number(stats.unsubscribed || 0) + Number(stats.bounced || 0);
+    return `
+      <button class="campaign-card ${isActive ? 'campaign-card active' : ''}" data-campaign-card="${escapeHtml(campaign.campaignId)}" type="button">
+        <strong>${escapeHtml(campaign.name || campaign.campaignId)}</strong>
+        <span>${escapeHtml(automationLabel(campaign.automationStatus))} · ${count} leads · ${escapeHtml(stats.replies || 0)} replies · ${escapeHtml(stops)} stops</span>
+      </button>
+    `;
+  }).join('');
+}
+
+function campaignStatsFor(campaignId) {
+  return (state.campaignStats || []).find((campaign) => campaign.campaignId === campaignId) || {};
+}
+
+function campaignCounts() {
+  const leadIdsByCampaign = state.enrollments.reduce((sets, enrollment) => {
+    const key = isAssignedCampaign(enrollment.campaignId) ? enrollment.campaignId : 'unassigned';
+    sets[key] = sets[key] || new Set();
+    sets[key].add(String(enrollment.leadId));
+    return sets;
+  }, {});
+  return Object.fromEntries(Object.entries(leadIdsByCampaign).map(([campaignId, leadIds]) => [campaignId, leadIds.size]));
+}
+
+function isAssignedCampaign(campaignId) {
+  return Boolean(campaignId)
+    && campaignId !== 'unassigned'
+    && state.campaigns.some((campaign) => campaign.campaignId === campaignId);
+}
+
+function showNotice(message) {
+  const notice = document.querySelector('#notice');
+  notice.textContent = message;
+  notice.classList.toggle('active', Boolean(message));
+}
+
+function showError(error) {
+  showNotice(error && error.message ? error.message : String(error));
+}
+
+function showConfirmDialog(options) {
+  return showAppDialog({
+    ...options,
+    type: 'confirm',
+    cancelText: options.cancelText || 'Cancel',
+    confirmText: options.confirmText || 'Confirm'
+  });
+}
+
+function showTextInputDialog(options) {
+  return showAppDialog({
+    ...options,
+    type: 'input',
+    cancelText: options.cancelText || 'Cancel',
+    confirmText: options.confirmText || 'Save'
+  });
+}
+
+function showAppDialog(options) {
+  const root = ensureDialogRoot();
+  const isInput = options.type === 'input';
+  const dialogClass = options.danger ? 'app-dialog danger-dialog' : 'app-dialog';
+  const detail = options.detail ? `<p class="dialog-detail">${escapeHtml(options.detail)}</p>` : '';
+  const input = isInput ? `
+    <label class="dialog-field">${escapeHtml(options.label || 'Name')}
+      <input class="input-like" data-dialog-input value="${escapeHtml(options.value || '')}" placeholder="${escapeHtml(options.placeholder || '')}">
+    </label>
+  ` : '';
+
+  root.innerHTML = `
+    <div class="dialog-backdrop">
+      <section class="${dialogClass}" role="dialog" aria-modal="true" aria-labelledby="dialog-title">
+        <p class="dialog-kicker">ColdPilot</p>
+        <h2 id="dialog-title">${escapeHtml(options.title || 'Confirm action')}</h2>
+        <p class="dialog-message">${escapeHtml(options.message || '')}</p>
+        ${detail}
+        ${input}
+        <div class="dialog-actions">
+          <button data-dialog-cancel type="button">${escapeHtml(options.cancelText)}</button>
+          <button data-dialog-confirm class="${options.danger ? 'danger-button' : ''}" type="button">${escapeHtml(options.confirmText)}</button>
+        </div>
+      </section>
+    </div>
+  `;
+
+  return new Promise((resolve) => {
+    const cancelButton = root.querySelector('[data-dialog-cancel]');
+    const confirmButton = root.querySelector('[data-dialog-confirm]');
+    const inputNode = root.querySelector('[data-dialog-input]');
+    const backdrop = root.querySelector('.dialog-backdrop');
+
+    const closeDialog = (value) => {
+      document.removeEventListener('keydown', handleDialogKeydown);
+      root.innerHTML = '';
+      resolve(value);
+    };
+    const cancelValue = isInput ? null : false;
+    const confirmValue = () => isInput ? inputNode.value : true;
+    const handleDialogKeydown = (event) => {
+      if (event.key === 'Escape') closeDialog(cancelValue);
+      if (event.key === 'Enter' && isInput) closeDialog(confirmValue());
+    };
+
+    cancelButton.addEventListener('click', () => closeDialog(cancelValue));
+    confirmButton.addEventListener('click', () => closeDialog(confirmValue()));
+    backdrop.addEventListener('click', (event) => {
+      if (event.target === backdrop) closeDialog(cancelValue);
+    });
+    document.addEventListener('keydown', handleDialogKeydown);
+
+    if (inputNode) {
+      inputNode.focus();
+      inputNode.select();
+    } else {
+      confirmButton.focus();
+    }
+  });
+}
+
+function showPreviewDialog(options) {
+  const root = ensureDialogRoot();
+  const title = options.title || 'Email preview';
+  const subject = options.subject || '(no subject)';
+  const html = options.html || '';
+
+  root.innerHTML = `
+    <div class="dialog-backdrop">
+      <section class="app-dialog preview-dialog" role="dialog" aria-modal="true" aria-labelledby="dialog-title">
+        <p class="dialog-kicker">ColdPilot</p>
+        <h2 id="dialog-title">${escapeHtml(title)}</h2>
+        <p class="dialog-message"><strong>Subject:</strong> ${escapeHtml(subject)}</p>
+        <iframe class="preview-dialog-frame" sandbox="" srcdoc="${escapeHtml(html)}"></iframe>
+        <div class="dialog-actions">
+          <button data-dialog-confirm type="button">Close</button>
+        </div>
+      </section>
+    </div>
+  `;
+
+  const closeButton = root.querySelector('[data-dialog-confirm]');
+  const backdrop = root.querySelector('.dialog-backdrop');
+  const closeDialog = () => {
+    document.removeEventListener('keydown', handlePreviewKeydown);
+    root.innerHTML = '';
+  };
+  const handlePreviewKeydown = (event) => {
+    if (event.key === 'Escape' || event.key === 'Enter') closeDialog();
+  };
+
+  closeButton.addEventListener('click', closeDialog);
+  backdrop.addEventListener('click', (event) => {
+    if (event.target === backdrop) closeDialog();
+  });
+  document.addEventListener('keydown', handlePreviewKeydown);
+  closeButton.focus();
+}
+
+function ensureDialogRoot() {
+  let root = document.querySelector('#app-dialog-root');
+  if (root) return root;
+
+  root = document.createElement('div');
+  root.id = 'app-dialog-root';
+  document.body.appendChild(root);
+  return root;
+}
+
+function escapeHtml(value) {
+  return String(value ?? '')
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+    .replaceAll('"', '&quot;')
+    .replaceAll("'", '&#039;');
+}
+</script>

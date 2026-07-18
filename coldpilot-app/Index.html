@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <base target="_top">
+    <title>ColdPilot</title>
+    <?!= include('Styles'); ?>
+  </head>
+  <body>
+    <main class="app-shell">
+      <aside class="sidebar" aria-label="Primary">
+        <div class="brand">
+          <span class="brand-mark" aria-hidden="true">C</span>
+          <span>ColdPilot</span>
+        </div>
+        <nav class="nav-list">
+          <button class="nav-item active" data-tab="dashboard">Dashboard</button>
+          <button class="nav-item" data-tab="leads">Leads</button>
+          <button class="nav-item" data-tab="sequence">Campaign</button>
+          <button class="nav-item" data-tab="queue">Queue</button>
+          <button class="nav-item" data-tab="settings">Settings</button>
+        </nav>
+      </aside>
+
+      <section class="workspace">
+        <header class="topbar">
+          <div>
+            <p class="eyebrow" id="active-user">Loading</p>
+            <h1>Cold outreach control room</h1>
+          </div>
+          <div class="topbar-actions">
+            <label class="file-button">
+              Import CSV
+              <input id="csv-input" type="file" accept=".csv,text/csv">
+            </label>
+            <button id="sync-replies" type="button">Sync replies</button>
+          </div>
+        </header>
+
+        <div id="notice" class="notice">Loading your Sheet data...</div>
+        <section id="tab-dashboard" class="tab-panel active"></section>
+        <section id="tab-leads" class="tab-panel"></section>
+        <section id="tab-sequence" class="tab-panel"></section>
+        <section id="tab-queue" class="tab-panel"></section>
+        <section id="tab-settings" class="tab-panel"></section>
+      </section>
+    </main>
+
+    <?!= include('Client'); ?>
+  </body>
+</html>
