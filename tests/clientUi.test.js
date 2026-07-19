@@ -243,11 +243,11 @@ test('server success callbacks never directly force a tab switch', () => {
   });
 });
 
-test('open dashboard auto sync checks every minute', () => {
+test('dashboard explains that automatic sending runs every minute while closed', () => {
   const script = clientScript();
 
   assert.match(script, /AUTO_SYNC_MS\s*=\s*1\s*\*\s*60\s*\*\s*1000/);
-  assert.match(script, /Auto sync: every minute while this app is open/);
+  assert.match(script, /Automatic sends are checked every minute, even while this app is closed/);
 });
 
 test('open dashboard auto sync stands down when background trigger is installed', () => {
@@ -292,7 +292,9 @@ test('queue distinguishes due-now sends from upcoming previews', () => {
   const script = clientScript();
   const context = loadClientContext();
 
-  assert.match(script, /Send due now/);
+  assert.match(script, /Send all due now/);
+  assert.doesNotMatch(script, /batch-limit/);
+  assert.doesNotMatch(script, /Daily cap:/);
   assert.match(script, /\$\{escapeHtml\(dueCount\)\} due now/);
   assert.match(script, /function sendSummaryNotice\(summary\)/);
   assert.equal(
@@ -407,11 +409,18 @@ test('Leads tab renders three independently scrollable lead boxes', () => {
   assert.match(styles, /\.lead-card[\s\S]*?scroll-snap-align:\s*start/);
 });
 
-test('select all eligible ignores protected lead checkboxes', () => {
+test('each lead box has scoped select, campaign, assign, and delete controls', () => {
   const script = clientScript();
-  const changeBlock = script.match(/if \(event\.target\.id === 'select-all-leads'\)[\s\S]*?\n  \}/)?.[0] || '';
 
-  assert.match(changeBlock, /if \(!checkbox\.disabled\) checkbox\.checked = event\.target\.checked/);
+  assert.match(script, /data-select-all-lead-bucket/);
+  assert.match(script, /data-lead-campaign-select/);
+  assert.match(script, /data-assign-lead-bucket/);
+  assert.match(script, /data-delete-lead-bucket/);
+  assert.match(script, /function selectedLeadIds\(bucket\)/);
+  assert.match(script, /leadBox\.querySelectorAll\('\[data-lead-checkbox\]:checked'\)/);
+  assert.match(script, /function updateLeadBoxSelectionState\(leadBox\)/);
+  assert.doesNotMatch(script, /id="select-all-leads"/);
+  assert.doesNotMatch(script, /data-lead-checkbox[^>]*disabled/);
 });
 
 test('campaign toolbar wraps instead of forcing one overflowing row', () => {

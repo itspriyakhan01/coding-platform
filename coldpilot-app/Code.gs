@@ -1,5 +1,7 @@
 const SPREADSHEET_ID = '1pVljEDN-Vccx63xhjSWhhyIomAKmNbgYRvlS99L8lgg';
 const OUTREACH_TRIGGER_MINUTES = 1;
+const REPLY_SYNC_MINUTES = 1;
+const REPLY_SEARCH_OVERLAP_MINUTES = 2;
 const SEND_CLAIM_STALE_MINUTES = 10;
 const PENDING_UNSUBSCRIBE_PREFIX = 'pendingUnsubscribe:';
 const LOCK_WAIT_SLICE_MS = 10000;
@@ -125,15 +127,16 @@ function setupDatabase() {
   }]);
 
   appendObjects_('Settings', [
-    { key: 'dailyCap', value: '25' },
     { key: 'autoSendEnabled', value: 'false' },
-    { key: 'autoSendCap', value: '10' },
     { key: 'outreachTriggerMinutes', value: '' },
     { key: 'includeUnsubscribeFooter', value: 'true' },
     { key: 'unsubscribeBaseUrl', value: '' },
     { key: 'physicalAddress', value: 'Add your business mailing address here' },
     { key: 'lastHeartbeatAt', value: '' },
-    { key: 'lastHeartbeatError', value: '' }
+    { key: 'lastHeartbeatError', value: '' },
+    { key: 'lastReplySyncAttemptAt', value: '' },
+    { key: 'lastReplySyncAt', value: '' },
+    { key: 'lastReplySyncError', value: '' }
   ]);
 
   return getBootstrapData();
@@ -578,8 +581,7 @@ function claimDueSends_(limit, options) {
   return withScriptLock_(() => {
     ensureDatabase_();
     const userEmail = getCurrentUserEmail_();
-    const settings = objectFromSettings_(readObjects_('Settings'));
-    const cap = normalizeSendLimit_(limit, settings.dailyCap);
+    const settings = objectFromSettings_(readObjects_('Settings') || []);
     const leads = readObjects_('Leads');
     const enrollments = readObjects_('CampaignEnrollments');
     const campaigns = readObjects_('Campaigns');
@@ -628,7 +630,6 @@ function claimDueSends_(limit, options) {
       })
       .filter((row) => isCampaignSendable_(row.campaignId, campaigns, options))
       .forEach((row, index) => {
-        if (claims.length >= cap) return;
         const lead = enrollmentMode ? leadById.get(String(row.leadId)) : row;
         const sentStep = Number(row.currentStep || 1);
         const campaignId = row.campaignId || 'default';
@@ -896,52 +897,173 @@ function claimedStateRow_(rows, claim) {
 function createReplySyncSnapshot_() {
   return withScriptLock_(() => {
     ensureDatabase_();
+    const settings = objectFromSettings_(readObjects_('Settings') || []);
     return {
       leads: readObjects_('Leads').map((lead) => ({ ...lead })),
       enrollments: readObjects_('CampaignEnrollments').map((enrollment) => ({ ...enrollment })),
       replies: readObjects_('Replies').map((reply) => ({ ...reply })),
-      sentEmails: readObjects_('SentEmails').map((email) => ({ ...email }))
+      sentEmails: readObjects_('SentEmails').map((email) => ({ ...email })),
+      gmailSearchQuery: recentGmailSearchQuery_(settings.lastReplySyncAt)
     };
   });
 }
 
 function scanRecentReplies_(snapshot) {
-  const bouncedEmails = scanBouncedEmails_(snapshot.leads, snapshot.enrollments || []);
+  if (isAdvancedGmailAvailable_()) return scanRecentRepliesWithGmailApi_(snapshot);
+  return scanRecentRepliesWithGmailApp_(snapshot);
+}
+
+function scanRecentRepliesWithGmailApi_(snapshot) {
+  const gmailSearchQuery = snapshot.gmailSearchQuery || 'newer_than:1d';
+  const threads = gmailApiReplyThreads_(gmailSearchQuery);
+  const bouncedEmails = bouncedEmailsFromThreads_(threads, snapshot.leads, snapshot.enrollments || []);
+  return matchReplyThreads_(snapshot, threads, bouncedEmails);
+}
+
+function scanRecentRepliesWithGmailApp_(snapshot) {
+  const gmailSearchQuery = snapshot.gmailSearchQuery || 'newer_than:1d';
+  const bouncedEmails = scanBouncedEmails_(snapshot.leads, snapshot.enrollments || [], gmailSearchQuery);
+  const threads = GmailApp.search(`in:anywhere ${gmailSearchQuery}`, 0, 100);
+  return matchReplyThreads_(snapshot, threads, bouncedEmails);
+}
+
+function matchReplyThreads_(snapshot, threads, bouncedEmails) {
   const trackers = replyTrackers_(snapshot.leads, snapshot.sentEmails, bouncedEmails, snapshot.enrollments || []);
   const replyMatches = [];
-  if (trackers.length) {
-    const currentUserEmail = String(getCurrentUserEmail_() || '').trim().toLowerCase();
-    const threads = GmailApp.search('in:anywhere newer_than:30d', 0, 100);
-    const matchedTrackerIds = new Set();
-    threads.forEach((thread) => {
-      const threadId = thread.getId();
-      thread.getMessages().slice().reverse().forEach((message) => {
-        if (isBounceSender_(message.getFrom(), message.getSubject(), message.getPlainBody())) return;
-        const email = extractEmail_(message.getFrom());
-        if (!email || email === currentUserEmail) return;
-        const candidates = trackers.filter((tracker) =>
-          !matchedTrackerIds.has(tracker.trackerId)
-          && (tracker.email === email || tracker.threadIds.has(String(threadId || '')))
-        );
-        const match = candidates.find((tracker) => messageMatchesTrackedLead_(message, threadId, tracker));
-        if (!match) return;
-        matchedTrackerIds.add(match.trackerId);
-        replyMatches.push({
-          leadId: match.leadId,
-          enrollmentId: match.enrollmentId || '',
-          campaignId: match.campaignId || '',
-          email: match.email,
-          message: message,
-          threadId: threadId
-        });
+  const currentUserEmail = String(getCurrentUserEmail_() || '').trim().toLowerCase();
+  const matchedTrackerIds = new Set();
+  (threads || []).forEach((thread) => {
+    const threadId = thread.getId();
+    thread.getMessages().slice().reverse().forEach((message) => {
+      if (isBounceSender_(message.getFrom(), message.getSubject(), message.getPlainBody())) return;
+      const email = extractEmail_(message.getFrom());
+      if (!email || email === currentUserEmail) return;
+      const candidates = trackers.filter((tracker) =>
+        !matchedTrackerIds.has(tracker.trackerId)
+        && (tracker.email === email || tracker.threadIds.has(String(threadId || '')))
+      );
+      const match = candidates.find((tracker) => messageMatchesTrackedLead_(message, threadId, tracker));
+      if (!match) return;
+      matchedTrackerIds.add(match.trackerId);
+      replyMatches.push({
+        leadId: match.leadId,
+        enrollmentId: match.enrollmentId || '',
+        campaignId: match.campaignId || '',
+        email: match.email,
+        message: message,
+        threadId: threadId
       });
     });
-  }
+  });
 
   return {
     bouncedEmails: bouncedEmails,
     replyMatches: replyMatches
   };
+}
+
+function isAdvancedGmailAvailable_() {
+  return typeof Gmail !== 'undefined'
+    && Gmail.Users
+    && Gmail.Users.Messages
+    && typeof Gmail.Users.Messages.list === 'function'
+    && typeof Gmail.Users.Messages.get === 'function';
+}
+
+function gmailApiReplyThreads_(gmailSearchQuery) {
+  const messageRefs = [];
+  let pageToken = '';
+  do {
+    const options = {
+      q: `in:anywhere ${gmailSearchQuery || 'newer_than:1d'} -from:me`,
+      maxResults: 100
+    };
+    if (pageToken) options.pageToken = pageToken;
+    const response = Gmail.Users.Messages.list('me', options) || {};
+    (response.messages || []).forEach((message) => messageRefs.push(message));
+    pageToken = response.nextPageToken || '';
+  } while (pageToken);
+
+  const seenMessageIds = new Set();
+  const messagesByThreadId = new Map();
+  messageRefs.forEach((messageRef) => {
+    const messageId = String(messageRef && messageRef.id || '');
+    if (!messageId || seenMessageIds.has(messageId)) return;
+    seenMessageIds.add(messageId);
+    const resource = Gmail.Users.Messages.get('me', messageId, { format: 'full' });
+    if (!resource || (resource.labelIds || []).includes('SENT')) return;
+    const threadId = String(resource.threadId || messageRef.threadId || messageId);
+    const messages = messagesByThreadId.get(threadId) || [];
+    messages.push(gmailApiMessageAdapter_(resource));
+    messagesByThreadId.set(threadId, messages);
+  });
+
+  return Array.from(messagesByThreadId.entries()).map(([threadId, messages]) => ({
+    getId: () => threadId,
+    getMessages: () => messages.sort((left, right) => left.getDate().getTime() - right.getDate().getTime())
+  }));
+}
+
+function gmailApiMessageAdapter_(resource) {
+  const headers = gmailApiHeaders_(resource && resource.payload && resource.payload.headers);
+  const plainBody = gmailApiPlainBody_(resource && resource.payload) || String(resource && resource.snippet || '');
+  const internalDate = Number(resource && resource.internalDate);
+  const receivedAt = Number.isFinite(internalDate) && internalDate > 0 ? new Date(internalDate) : new Date();
+  return {
+    getFrom: () => headers.from || '',
+    getSubject: () => headers.subject || '',
+    getPlainBody: () => plainBody,
+    getDate: () => receivedAt
+  };
+}
+
+function gmailApiHeaders_(headers) {
+  return (headers || []).reduce((result, header) => {
+    const name = String(header && header.name || '').trim().toLowerCase();
+    if (name) result[name] = String(header && header.value || '');
+    return result;
+  }, {});
+}
+
+function gmailApiPlainBody_(payload) {
+  if (!payload) return '';
+  const mimeType = String(payload.mimeType || '').toLowerCase();
+  const decoded = decodeGmailApiData_(payload.body && payload.body.data);
+  if (mimeType === 'text/plain' && decoded) return decoded;
+
+  const parts = payload.parts || [];
+  for (const part of parts) {
+    const plain = gmailApiPlainBody_(part);
+    if (plain) return plain;
+  }
+
+  if (mimeType === 'text/html' && decoded) return stripHtml_(decoded);
+  return '';
+}
+
+function decodeGmailApiData_(data) {
+  if (!data) return '';
+  try {
+    return Utilities.newBlob(Utilities.base64DecodeWebSafe(String(data))).getDataAsString();
+  } catch (error) {
+    return '';
+  }
+}
+
+function bouncedEmailsFromThreads_(threads, leads, enrollments) {
+  const activeEmails = activeBounceEmails_(leads, enrollments);
+  if (!activeEmails.size) return new Set();
+  const bouncedEmails = new Set();
+  (threads || []).forEach((thread) => {
+    thread.getMessages().forEach((message) => {
+      const subject = message.getSubject();
+      const body = message.getPlainBody();
+      if (!isBounceSender_(message.getFrom(), subject, body)) return;
+      const email = findBouncedEmail_(`${subject}\n${body}`, activeEmails);
+      if (email) bouncedEmails.add(email);
+    });
+  });
+  return bouncedEmails;
 }
 
 function mergeReplySyncResults_(results) {
@@ -1032,20 +1154,16 @@ function mergeReplySyncResults_(results) {
   });
 }
 
-function scanBouncedEmails_(leads, enrollments) {
-  const leadById = new Map((leads || []).map((lead) => [String(lead.id), lead]));
-  const source = enrollments && enrollments.length ? enrollments : leads;
-  const activeEmails = new Set(
-    source
-      .filter((row) => ['ready', 'sent', 'waiting', 'sending'].includes(row.status))
-      .map((row) => enrollments && enrollments.length ? leadById.get(String(row.leadId)) : row)
-      .map((lead) => String(lead && lead.email || '').trim().toLowerCase())
-      .filter(Boolean)
-  );
+function scanBouncedEmails_(leads, enrollments, gmailSearchQuery) {
+  const activeEmails = activeBounceEmails_(leads, enrollments);
   if (!activeEmails.size) return new Set();
 
   const bouncedEmails = new Set();
-  const threads = GmailApp.search('from:(mailer-daemon OR postmaster OR "Mail Delivery Subsystem") newer_than:30d', 0, 20);
+  const threads = GmailApp.search(
+    `from:(mailer-daemon OR postmaster OR "Mail Delivery Subsystem") ${gmailSearchQuery || 'newer_than:1d'}`,
+    0,
+    20
+  );
   threads.forEach((thread) => {
     thread.getMessages().forEach((message) => {
       const subject = message.getSubject();
@@ -1056,6 +1174,18 @@ function scanBouncedEmails_(leads, enrollments) {
     });
   });
   return bouncedEmails;
+}
+
+function activeBounceEmails_(leads, enrollments) {
+  const leadById = new Map((leads || []).map((lead) => [String(lead.id), lead]));
+  const source = enrollments && enrollments.length ? enrollments : leads;
+  return new Set(
+    source
+      .filter((row) => ['sent', 'waiting', 'done'].includes(row.status))
+      .map((row) => enrollments && enrollments.length ? leadById.get(String(row.leadId)) : row)
+      .map((lead) => String(lead && lead.email || '').trim().toLowerCase())
+      .filter(Boolean)
+  );
 }
 
 function replyTrackers_(leads, sentEmails, bouncedEmails, enrollments) {
@@ -1138,6 +1268,11 @@ function ensureAutomationEngineInstalled_(campaigns) {
 }
 
 function ensureOutreachTrigger_() {
+  const triggers = getOutreachTriggers_();
+  if (triggers.length === 1) {
+    setSetting_('outreachTriggerMinutes', String(OUTREACH_TRIGGER_MINUTES));
+    return;
+  }
   removeOutreachTriggers_();
   ScriptApp.newTrigger('outreachHeartbeat').timeBased().everyMinutes(OUTREACH_TRIGGER_MINUTES).create();
   setSetting_('outreachTriggerMinutes', String(OUTREACH_TRIGGER_MINUTES));
@@ -1165,7 +1300,7 @@ function outreachHeartbeat() {
   // Campaign automation is authoritative. The legacy global setting must never
   // silently disable campaigns that the user explicitly marked Automatic.
   try {
-    const result = sendDueBatch(normalizeSendLimit_(settings.autoSendCap, settings.dailyCap), {
+    const result = sendDueBatch(null, {
       automatedOnly: true,
       skipBootstrap: true
     });
@@ -1178,17 +1313,22 @@ function outreachHeartbeat() {
     sendError = error && error.message ? error.message : String(error);
   }
 
-  // Reply scanning is isolated so a Gmail search failure cannot block delivery.
-  try {
-    syncReplies({ skipBootstrap: true });
-  } catch (error) {
-    replyError = error && error.message ? error.message : String(error);
+  // Sending stays on the one-minute heartbeat. Gmail inbox scanning is less
+  // frequent and cursor-based so an idle app does not burn the daily Gmail quota.
+  if (isReplySyncDue_(settings.lastReplySyncAttemptAt || settings.lastReplySyncAt, new Date(now))) {
+    try {
+      syncReplies({ skipBootstrap: true });
+      setSetting_('lastReplySyncAt', now);
+      setSetting_('lastReplySyncError', '');
+    } catch (error) {
+      replyError = error && error.message ? error.message : String(error);
+      setSetting_('lastReplySyncError', replyError);
+    }
+    setSetting_('lastReplySyncAttemptAt', now);
   }
 
   setSetting_('lastHeartbeatAt', now);
   setSetting_('lastHeartbeatError', sendError);
-  setSetting_('lastReplySyncAt', now);
-  setSetting_('lastReplySyncError', replyError);
   return { ok: !sendError, sendSummary: sendSummary, sendError: sendError, replyError: replyError };
 }
 
@@ -1405,15 +1545,14 @@ function ensureDefaultRows_() {
     }]);
   }
 
-  ensureSetting_('dailyCap', '25');
   ensureSetting_('autoSendEnabled', 'false');
-  ensureSetting_('autoSendCap', '10');
   ensureSetting_('outreachTriggerMinutes', '');
   ensureSetting_('includeUnsubscribeFooter', 'true');
   ensureSetting_('unsubscribeBaseUrl', '');
   ensureSetting_('physicalAddress', 'Add your business mailing address here');
   ensureSetting_('lastHeartbeatAt', '');
   ensureSetting_('lastHeartbeatError', '');
+  ensureSetting_('lastReplySyncAttemptAt', '');
   ensureSetting_('lastReplySyncAt', '');
   ensureSetting_('lastReplySyncError', '');
 }
@@ -1594,13 +1733,17 @@ function isCampaignSendable_(campaignId, campaigns, options) {
   return true;
 }
 
-function normalizeSendLimit_(preferred, fallback) {
-  const candidates = [preferred, fallback, 10];
-  for (const candidate of candidates) {
-    const value = Number(candidate);
-    if (Number.isFinite(value) && value > 0) return Math.min(Math.floor(value), 150);
-  }
-  return 10;
+function isReplySyncDue_(lastReplySyncAt, nowDate) {
+  const lastSyncTime = dateValue_(lastReplySyncAt);
+  if (!lastSyncTime) return true;
+  return nowDate.getTime() - lastSyncTime >= REPLY_SYNC_MINUTES * 60 * 1000;
+}
+
+function recentGmailSearchQuery_(lastReplySyncAt) {
+  const lastSyncTime = dateValue_(lastReplySyncAt);
+  if (!lastSyncTime) return 'newer_than:1d';
+  const overlapMs = REPLY_SEARCH_OVERLAP_MINUTES * 60 * 1000;
+  return `after:${Math.floor((lastSyncTime - overlapMs) / 1000)}`;
 }
 
 function isSendDue_(nextSendAt, nowDate) {

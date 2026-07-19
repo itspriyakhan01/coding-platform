@@ -257,8 +257,8 @@ function handleActionClick(event) {
     scrollLeadBox(bucket, Number(direction));
   }
   if (event.target.dataset.campaignHistory) showCampaignHistoryDialog(event.target.dataset.campaignHistory);
-  if (event.target.id === 'assign-campaign') assignSelectedCampaign();
-  if (event.target.id === 'delete-selected-leads') deleteSelectedLeads();
+  if (event.target.dataset.assignLeadBucket) assignSelectedCampaign(event.target.dataset.assignLeadBucket);
+  if (event.target.dataset.deleteLeadBucket) deleteSelectedLeads(event.target.dataset.deleteLeadBucket);
   if (event.target.id === 'save-settings') saveSettings();
   if (event.target.dataset.campaignCard) {
     state.selectedCampaignId = event.target.dataset.campaignCard;
@@ -276,10 +276,15 @@ function handleActionChange(event) {
     state.selectedCampaignId = event.target.value || 'default';
     renderSequence();
   }
-  if (event.target.id === 'select-all-leads') {
-    document.querySelectorAll('[data-lead-checkbox]').forEach((checkbox) => {
-      if (!checkbox.disabled) checkbox.checked = event.target.checked;
+  if (event.target.dataset.selectAllLeadBucket) {
+    const leadBox = event.target.closest('[data-lead-box]');
+    leadBox?.querySelectorAll('[data-lead-checkbox]').forEach((checkbox) => {
+      checkbox.checked = event.target.checked;
     });
+    event.target.indeterminate = false;
+  }
+  if (event.target.matches('[data-lead-checkbox]')) {
+    updateLeadBoxSelectionState(event.target.closest('[data-lead-box]'));
   }
   handleCampaignDraftInput(event);
 }
@@ -331,9 +336,8 @@ function hasUnsavedCampaignDraft() {
 }
 
 function sendBatch() {
-  const limit = Number(document.querySelector('#batch-limit')?.value || state.settings.dailyCap || 25);
   const startedTab = activeTabId();
-  showNotice(`Sending up to ${limit} due emails from ${state.currentUser}...`);
+  showNotice(`Sending all due emails from ${state.currentUser}...`);
   google.script.run
     .withSuccessHandler((data) => {
       const notice = sendSummaryNotice(data.sendSummary);
@@ -342,7 +346,7 @@ function sendBatch() {
       setActiveTabIfStillOn(startedTab, 'dashboard');
     })
     .withFailureHandler(showError)
-    .sendDueBatch(limit);
+    .sendDueBatch();
 }
 
 function sendSummaryNotice(summary) {
@@ -659,8 +663,21 @@ async function deleteLeadFromTable(leadId) {
   });
 }
 
-function selectedLeadIds() {
-  return [...document.querySelectorAll('[data-lead-checkbox]:checked')].map((checkbox) => checkbox.value);
+function selectedLeadIds(bucket) {
+  const leadBox = bucket ? document.querySelector(`[data-lead-box="${bucket}"]`) : document;
+  return leadBox
+    ? [...leadBox.querySelectorAll('[data-lead-checkbox]:checked')].map((checkbox) => checkbox.value)
+    : [];
+}
+
+function updateLeadBoxSelectionState(leadBox) {
+  if (!leadBox) return;
+  const selectAll = leadBox.querySelector('[data-select-all-lead-bucket]');
+  if (!selectAll) return;
+  const checkboxes = [...leadBox.querySelectorAll('[data-lead-checkbox]')];
+  const selectedCount = checkboxes.filter((checkbox) => checkbox.checked).length;
+  selectAll.checked = Boolean(checkboxes.length) && selectedCount === checkboxes.length;
+  selectAll.indeterminate = selectedCount > 0 && selectedCount < checkboxes.length;
 }
 
 function applyOptimisticDeleteLeads(leadIds) {
@@ -764,12 +781,13 @@ function normalizedIsoDate(value) {
   return Number.isFinite(date.getTime()) ? date.toISOString() : '';
 }
 
-function assignSelectedCampaign() {
-  const leadIds = selectedLeadIds().filter((leadId) => {
+function assignSelectedCampaign(bucket) {
+  const leadIds = selectedLeadIds(bucket).filter((leadId) => {
     const lead = state.leads.find((item) => item.id === leadId);
     return lead && canAssignLead(lead);
   });
-  const campaignId = document.querySelector('#lead-campaign-select')?.value || state.selectedCampaignId || 'default';
+  const leadBox = document.querySelector(`[data-lead-box="${bucket}"]`);
+  const campaignId = leadBox?.querySelector('[data-lead-campaign-select]')?.value || state.selectedCampaignId || 'default';
   if (!leadIds.length) {
     showError('Select at least one eligible lead.');
     return;
@@ -784,8 +802,8 @@ function assignSelectedCampaign() {
   });
 }
 
-async function deleteSelectedLeads() {
-  const leadIds = selectedLeadIds();
+async function deleteSelectedLeads(bucket) {
+  const leadIds = selectedLeadIds(bucket);
   if (!leadIds.length) {
     showError('Select at least one lead.');
     return;
@@ -859,8 +877,8 @@ function renderDashboard() {
       <div class="panel">
         <h2>Sender</h2>
         <p>${escapeHtml(state.currentUser)}</p>
-        <p class="muted">Daily cap: ${escapeHtml(state.settings.dailyCap || 25)}</p>
-        <p class="muted">Auto sync: every minute while this app is open</p>
+        <p class="muted">Automatic sends are checked every minute, even while this app is closed.</p>
+        <p class="muted">Delivery remains subject to the sender account's Google quotas.</p>
       </div>
     </div>
     <div class="panel analytics-panel">
@@ -877,18 +895,6 @@ function renderLeads() {
     done: sortLeadsForBox(state.leads.filter((lead) => leadBucketFor(lead) === 'done'))
   };
   panels.leads.innerHTML = `
-    <div class="panel lead-assignment-toolbar">
-      <div class="section-head">
-        <h2>Lead campaigns</h2>
-        <span class="lead-tools">
-          <label class="check-label"><input id="select-all-leads" type="checkbox"> Select all eligible</label>
-          <select id="lead-campaign-select" class="input-like compact-select">${campaignOptions(state.selectedCampaignId)}</select>
-          <button id="assign-campaign" type="button">Add to campaign</button>
-          <button id="delete-selected-leads" class="danger-button" type="button">Delete selected</button>
-        </span>
-      </div>
-      <p class="muted">A lead can participate in several campaigns at the same time. Unsubscribed and bounced leads stay protected.</p>
-    </div>
     <div class="lead-box-grid">
       ${renderLeadBox('new', 'New', grouped.new)}
       ${renderLeadBox('active', 'Active', grouped.active)}
@@ -899,6 +905,7 @@ function renderLeads() {
 
 function renderLeadBox(bucket, title, leads) {
   const hiddenCount = Math.max(0, leads.length - 3);
+  const assignableCount = leads.filter(canAssignLead).length;
   return `
     <section class="lead-box" data-lead-box="${escapeHtml(bucket)}">
       <div class="lead-box-head">
@@ -909,6 +916,14 @@ function renderLeadBox(bucket, title, leads) {
         <div class="lead-box-controls">
           <button class="icon-button" data-scroll-lead-box="${escapeHtml(bucket)}:-1" type="button" title="Previous lead" aria-label="Previous lead">&#8593;</button>
           <button class="icon-button" data-scroll-lead-box="${escapeHtml(bucket)}:1" type="button" title="Next lead" aria-label="Next lead">&#8595;</button>
+        </div>
+      </div>
+      <div class="lead-box-bulk">
+        <label class="check-label"><input data-select-all-lead-bucket="${escapeHtml(bucket)}" type="checkbox" ${leads.length ? '' : 'disabled'}> Select all</label>
+        <select data-lead-campaign-select="${escapeHtml(bucket)}" class="input-like compact-select" aria-label="Campaign for ${escapeHtml(title)} leads" ${assignableCount ? '' : 'disabled'}>${campaignOptions(state.selectedCampaignId)}</select>
+        <div class="lead-box-bulk-actions">
+          <button data-assign-lead-bucket="${escapeHtml(bucket)}" type="button" ${assignableCount ? '' : 'disabled'}>Add to campaign</button>
+          <button data-delete-lead-bucket="${escapeHtml(bucket)}" class="danger-button" type="button" ${leads.length ? '' : 'disabled'}>Delete selected</button>
         </div>
       </div>
       <div class="lead-box-list" data-lead-box-scroll="${escapeHtml(bucket)}" tabindex="0">
@@ -923,7 +938,6 @@ function renderLeadCard(lead, bucket) {
   const history = enrollmentsForLead(lead.id);
   const latest = history[0];
   const historyCount = history.length;
-  const assignable = canAssignLead(lead);
   const campaignPhase = latest ? leadCampaignPhase(latest) : '';
   const campaignSummary = latest
     ? `
@@ -937,7 +951,7 @@ function renderLeadCard(lead, bucket) {
   return `
     <article class="lead-card" data-lead-card="${escapeHtml(lead.id)}">
       <div class="lead-card-select">
-        <input data-lead-checkbox type="checkbox" value="${escapeHtml(lead.id)}" ${assignable ? '' : 'disabled'} aria-label="Select ${escapeHtml(lead.email || lead.firstName || 'lead')}">
+        <input data-lead-checkbox data-lead-bucket="${escapeHtml(bucket)}" type="checkbox" value="${escapeHtml(lead.id)}" aria-label="Select ${escapeHtml(lead.email || lead.firstName || 'lead')}">
       </div>
       <div class="lead-card-main">
         <strong>${escapeHtml(lead.firstName || lead.email || 'Unnamed lead')}</strong>
@@ -1129,8 +1143,7 @@ function renderQueue() {
     .map((enrollment) => ({ enrollment, lead: leadById.get(String(enrollment.leadId)) }))
     .filter((item) => item.lead)
     .filter((item) => isQueueEligible(item.enrollment, now))
-    .sort((left, right) => nextSendTimeFor(left.enrollment) - nextSendTimeFor(right.enrollment))
-    .slice(0, Number(state.settings.dailyCap || 25));
+    .sort((left, right) => nextSendTimeFor(left.enrollment) - nextSendTimeFor(right.enrollment));
   const dueCount = queue.filter(({ enrollment }) => nextSendTimeFor(enrollment) > 0 && nextSendTimeFor(enrollment) <= now).length;
   const upcomingCount = queue.length - dueCount;
   panels.queue.innerHTML = `
@@ -1140,10 +1153,7 @@ function renderQueue() {
           <h2>Send queue</h2>
           <span class="muted">${escapeHtml(dueCount)} due now · ${escapeHtml(upcomingCount)} upcoming</span>
         </div>
-        <span>
-          <input id="batch-limit" class="input-like" type="number" min="1" max="150" value="${escapeHtml(state.settings.dailyCap || 25)}" style="width: 86px;">
-          <button id="send-batch" type="button" ${dueCount ? '' : 'disabled'}>Send due now</button>
-        </span>
+        <button id="send-batch" type="button" ${dueCount ? '' : 'disabled'}>Send all due now</button>
       </div>
       <div class="queue-list">
         ${queue.map(({ enrollment, lead }) => `

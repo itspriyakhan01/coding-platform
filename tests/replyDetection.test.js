@@ -751,7 +751,7 @@ test('syncReplies records replies for done leads after the final campaign step',
   const { writes, appends } = runSync({
     leads: [lead],
     searchResults: {
-      'in:anywhere newer_than:30d': [thread('thread-1', [inbound])]
+      'in:anywhere newer_than:1d': [thread('thread-1', [inbound])]
     }
   });
 
@@ -779,7 +779,7 @@ test('syncReplies accepts a send-as alias reply from the exact stored thread', (
   const { writes, appends } = runSync({
     leads: [lead],
     searchResults: {
-      'in:anywhere newer_than:30d': [thread('thread-1', [inbound])]
+      'in:anywhere newer_than:1d': [thread('thread-1', [inbound])]
     }
   });
 
@@ -806,7 +806,7 @@ test('syncReplies never records a mailer-daemon notice as a thread reply', () =>
   const { writes, appends } = runSync({
     leads: [lead],
     searchResults: {
-      'in:anywhere newer_than:30d': [thread('thread-1', [failureNotice])]
+      'in:anywhere newer_than:1d': [thread('thread-1', [failureNotice])]
     }
   });
 
@@ -835,7 +835,7 @@ test('normal reply preserves an active sequence when campaign stopOnReply is fal
     campaigns: [{ campaignId: 'broadcast', stopOnReply: false }],
     leads: [lead],
     searchResults: {
-      'in:anywhere newer_than:30d': [thread('thread-1', [inbound])]
+      'in:anywhere newer_than:1d': [thread('thread-1', [inbound])]
     }
   });
 
@@ -876,7 +876,7 @@ test('normal reply stops only the matching campaign enrollment', () => {
       { leadId: 'lead-1', enrollmentId: 'e-b', campaignId: 'b', threadId: 'thread-b', subject: 'Campaign B', sentAt: '2026-07-10T09:00:00.000Z' }
     ],
     searchResults: {
-      'in:anywhere newer_than:30d': [thread('thread-a', [inbound])]
+      'in:anywhere newer_than:1d': [thread('thread-a', [inbound])]
     }
   });
 
@@ -911,7 +911,7 @@ test('unsubscribe reply stops every enrollment for the email', () => {
       { leadId: 'lead-1', enrollmentId: 'e-a', campaignId: 'a', threadId: 'thread-a', subject: 'Campaign A', sentAt: '2026-07-10T10:00:00.000Z' }
     ],
     searchResults: {
-      'in:anywhere newer_than:30d': [thread('thread-a', [inbound])]
+      'in:anywhere newer_than:1d': [thread('thread-a', [inbound])]
     }
   });
 
@@ -937,7 +937,7 @@ test('unsubscribe after an earlier reply still stops every enrollment', () => {
       { leadId: 'lead-1', enrollmentId: 'e-a', campaignId: 'a', threadId: 'thread-a', subject: 'Campaign A', sentAt: '2026-07-10T10:00:00.000Z' }
     ],
     searchResults: {
-      'in:anywhere newer_than:30d': [thread('thread-a', [inbound])]
+      'in:anywhere newer_than:1d': [thread('thread-a', [inbound])]
     }
   });
 
@@ -971,7 +971,7 @@ test('unsubscribe reply always stops matching rows when campaign stopOnReply is 
     campaigns: [{ campaignId: 'broadcast', stopOnReply: false }],
     leads: leads,
     searchResults: {
-      'in:anywhere newer_than:30d': [thread('thread-1', [inbound])]
+      'in:anywhere newer_than:1d': [thread('thread-1', [inbound])]
     }
   });
 
@@ -1268,7 +1268,7 @@ test('syncReplies ignores unsubscribe text that only appears in quoted original 
   const { writes } = runSync({
     leads: [lead],
     searchResults: {
-      'in:anywhere newer_than:30d': [thread('thread-1', [inbound])]
+      'in:anywhere newer_than:1d': [thread('thread-1', [inbound])]
     }
   });
 
@@ -1298,7 +1298,7 @@ test('syncReplies catches replies by sent subject when Gmail thread id was not s
       threadId: ''
     }],
     searchResults: {
-      'in:anywhere newer_than:30d': [thread('thread-1', [inbound])]
+      'in:anywhere newer_than:1d': [thread('thread-1', [inbound])]
     }
   });
 
@@ -1329,7 +1329,7 @@ test('syncReplies does not treat unrelated newer emails as campaign replies', ()
       threadId: ''
     }],
     searchResults: {
-      'in:anywhere newer_than:30d': [thread('unrelated-thread', [unrelated])]
+      'in:anywhere newer_than:1d': [thread('unrelated-thread', [unrelated])]
     }
   });
 
@@ -1766,7 +1766,7 @@ test('saveCampaignSequence prepares hidden automation when campaign is automatic
   assert.equal(writes.Settings.find((setting) => setting.key === 'triggerInstalledBy').value, 'sender@example.com');
 });
 
-test('automatic campaign save refreshes an existing background trigger to the current cadence', () => {
+test('automatic campaign save preserves one healthy background trigger', () => {
   const existingTrigger = {
     getHandlerFunction: () => 'outreachHeartbeat'
   };
@@ -1781,8 +1781,8 @@ test('automatic campaign save refreshes an existing background trigger to the cu
     }]
   });
 
-  assert.deepEqual(deletedTriggers, [existingTrigger]);
-  assert.deepEqual(createdTriggers, [{ handler: 'outreachHeartbeat', minutes: 1 }]);
+  assert.deepEqual(deletedTriggers, []);
+  assert.deepEqual(createdTriggers, []);
 });
 
 test('automatic heartbeat preserves Gmail send failures for dashboard diagnostics', () => {
@@ -1841,12 +1841,43 @@ test('automatic heartbeat sends even when the legacy global switch is false and 
   const result = context.outreachHeartbeat();
 
   assert.deepEqual(calls.map((call) => call.type), ['send', 'sync']);
-  assert.equal(calls[0].limit, 10);
+  assert.equal(calls[0].limit, null);
   assert.equal(calls[0].options.automatedOnly, true);
   assert.equal(calls[0].options.skipBootstrap, true);
   assert.equal(result.sendSummary.sent, 1);
   assert.equal(settings.lastHeartbeatError, '');
   assert.equal(settings.lastReplySyncError, 'Gmail search temporarily failed');
+  assert.ok(settings.lastReplySyncAttemptAt);
+});
+
+test('automatic heartbeat checks sends every minute but throttles Gmail reply scans', () => {
+  const calls = [];
+  const now = Date.now();
+  const context = loadCode();
+  context.ensureDatabase_ = () => {};
+  context.readObjects_ = (name) => name === 'Settings'
+    ? [{ key: 'lastReplySyncAt', value: new Date(now).toISOString() }]
+    : [];
+  context.sendDueBatch = (limit, options) => {
+    calls.push({ type: 'send', limit, options });
+    return { sendSummary: { claimed: 0, sent: 0, failed: 0, paused: 0, skipped: 0, errors: [] } };
+  };
+  context.syncReplies = () => calls.push({ type: 'sync' });
+  context.setSetting_ = () => {};
+
+  context.outreachHeartbeat();
+
+  assert.deepEqual(calls.map((call) => call.type), ['send']);
+  assert.equal(calls[0].limit, null);
+});
+
+test('reply sync searches only the recent cursor window after the first scan', () => {
+  const context = loadCode();
+  const query = context.recentGmailSearchQuery_('2026-07-19T10:00:00.000Z');
+  const expected = Math.floor((Date.parse('2026-07-19T10:00:00.000Z') - 2 * 60 * 1000) / 1000);
+
+  assert.equal(query, `after:${expected}`);
+  assert.equal(context.recentGmailSearchQuery_(''), 'newer_than:1d');
 });
 
 test('stale interrupted send claims return to the due queue', () => {
@@ -2623,6 +2654,99 @@ test('syncReplies uses bounded Gmail searches instead of one search per lead', (
   assert.ok(searchQueries.length <= 2, searchQueries.join('\n'));
 });
 
+test('syncReplies uses the Advanced Gmail API without spending GmailApp search quota', () => {
+  const body = Buffer.from('Yes, please send the details.').toString('base64url');
+  const writes = {};
+  const appends = {};
+  const apiCalls = [];
+  const context = loadCode({
+    Utilities: {
+      getUuid: () => 'reply-1',
+      base64DecodeWebSafe: (value) => Array.from(Buffer.from(value, 'base64url')),
+      newBlob: (bytes) => ({ getDataAsString: () => Buffer.from(bytes).toString('utf8') })
+    },
+    Gmail: {
+      Users: {
+        Messages: {
+          list: (userId, options) => {
+            apiCalls.push({ method: 'list', userId, options });
+            return { messages: [{ id: 'message-1', threadId: 'thread-1' }] };
+          },
+          get: (userId, messageId, options) => {
+            apiCalls.push({ method: 'get', userId, messageId, options });
+            return {
+              id: messageId,
+              threadId: 'thread-1',
+              labelIds: ['INBOX'],
+              internalDate: String(Date.parse('2026-07-19T10:05:00.000Z')),
+              payload: {
+                mimeType: 'text/plain',
+                headers: [
+                  { name: 'From', value: 'Alex <alex@example.com>' },
+                  { name: 'Subject', value: 'Re: Quick idea' }
+                ],
+                body: { data: body }
+              }
+            };
+          }
+        }
+      }
+    },
+    GmailApp: {
+      search: () => {
+        throw new Error('GmailApp search quota must not be used');
+      }
+    }
+  });
+  context.ensureDatabase_ = () => {};
+  context.getBootstrapData = () => ({ ok: true });
+  context.readObjects_ = (name) => {
+    const tables = {
+      Settings: [{ key: 'lastReplySyncAt', value: '2026-07-19T10:00:00.000Z' }],
+      Leads: [{
+        id: 'lead-1',
+        email: 'alex@example.com',
+        status: 'waiting',
+        lastSentAt: '2026-07-19T10:00:00.000Z',
+        nextSendAt: '2026-07-20T10:00:00.000Z',
+        threadId: 'thread-1'
+      }],
+      Campaigns: [{ campaignId: 'default', stopOnReply: true }],
+      Replies: [],
+      SentEmails: [{
+        leadId: 'lead-1',
+        campaignId: 'default',
+        subject: 'Quick idea',
+        sentAt: '2026-07-19T10:00:00.000Z',
+        threadId: 'thread-1'
+      }]
+    };
+    return (tables[name] || []).map((row) => ({ ...row }));
+  };
+  context.writeObjects_ = (name, rows) => {
+    writes[name] = rows.map((row) => ({ ...row }));
+  };
+  context.appendObjects_ = (name, rows) => {
+    appends[name] = (appends[name] || []).concat(rows.map((row) => ({ ...row })));
+  };
+  context.addSuppression_ = () => {};
+  context.getCurrentUserEmail_ = () => 'sender@example.com';
+
+  context.syncReplies();
+
+  assert.deepEqual(apiCalls.map((call) => call.method), ['list', 'get']);
+  assert.match(apiCalls[0].options.q, /after:\d+ -from:me/);
+  assert.equal(writes.Leads[0].status, 'replied');
+  assert.equal(appends.Replies[0].leadId, 'lead-1');
+});
+
+test('Apps Script manifest enables the Advanced Gmail API', () => {
+  const manifest = JSON.parse(fs.readFileSync('coldpilot-app/appsscript.json', 'utf8'));
+  const gmail = manifest.dependencies.enabledAdvancedServices.find((service) => service.serviceId === 'gmail');
+
+  assert.deepEqual(gmail, { userSymbol: 'Gmail', version: 'v1', serviceId: 'gmail' });
+});
+
 test('unsubscribe GET renders a confirmation page without mutating lead state', () => {
   const outputs = [];
   const context = loadCode({
@@ -2831,6 +2955,57 @@ test('automated send only sends due leads from automatic campaigns', () => {
   const { appends } = runSendDueBatch({ campaigns, leads, automatedOnly: true });
 
   assert.deepEqual(appends.SentEmails.map((email) => email.recipient), ['auto@example.com']);
+});
+
+test('send claiming has no ColdPilot batch or daily cap', () => {
+  const leads = Array.from({ length: 3 }, (_, index) => ({
+    id: `lead-${index}`,
+    email: `lead-${index}@example.com`,
+    campaignId: 'auto',
+    status: 'ready',
+    currentStep: 1,
+    nextSendAt: '2026-07-09T10:00:00.000Z'
+  }));
+  const harness = guardedClaimHarness({
+    leads,
+    campaigns: [{ campaignId: 'auto', automationStatus: 'automatic' }],
+    sequence: [{ campaignId: 'auto', step: 1, subject: 'Hello', body: 'Hi', threadMode: 'new' }]
+  });
+
+  const claims = harness.claims(1, { automatedOnly: true });
+
+  assert.equal(claims.length, 3);
+});
+
+test('one heartbeat claims all ten leads due this minute and leaves later leads queued', () => {
+  const dueAt = new Date(Date.now() - 1000).toISOString();
+  const laterAt = new Date(Date.now() + 3 * 60 * 1000).toISOString();
+  const leads = Array.from({ length: 10 }, (_, index) => ({
+    id: `due-${index}`,
+    email: `due-${index}@example.com`,
+    campaignId: 'auto',
+    status: 'ready',
+    currentStep: 1,
+    nextSendAt: dueAt
+  })).concat({
+    id: 'later',
+    email: 'later@example.com',
+    campaignId: 'auto',
+    status: 'ready',
+    currentStep: 1,
+    nextSendAt: laterAt
+  });
+  const harness = guardedClaimHarness({
+    leads,
+    campaigns: [{ campaignId: 'auto', automationStatus: 'automatic' }],
+    sequence: [{ campaignId: 'auto', step: 1, subject: 'Hello', body: 'Hi', threadMode: 'new' }]
+  });
+
+  const claims = harness.claims(null, { automatedOnly: true });
+
+  assert.equal(claims.length, 10);
+  assert.deepEqual(Array.from(claims, (claim) => claim.lead.id), leads.slice(0, 10).map((lead) => lead.id));
+  assert.equal(harness.leads().find((lead) => lead.id === 'later').status, 'ready');
 });
 
 test('manual send includes manual and automatic campaigns but skips paused campaigns', () => {

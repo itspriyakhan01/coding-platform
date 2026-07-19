@@ -362,16 +362,11 @@ h3 {
   margin-bottom: 0;
 }
 
-.lead-tools,
 .button-row {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
   gap: 10px;
-}
-
-.lead-assignment-toolbar {
-  margin-bottom: 22px;
 }
 
 .lead-box-grid {
@@ -401,6 +396,33 @@ h3 {
 .lead-box-controls {
   display: flex;
   gap: 8px;
+}
+
+.lead-box-bulk {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 8px;
+  align-items: center;
+  margin-bottom: 12px;
+}
+
+.lead-box-bulk .compact-select {
+  width: 100%;
+  min-width: 0;
+}
+
+.lead-box-bulk-actions {
+  grid-column: 1 / -1;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.lead-box-bulk-actions button {
+  min-width: 0;
+  padding-inline: 10px;
+  white-space: normal;
+  line-height: 1.2;
 }
 
 .icon-button {
