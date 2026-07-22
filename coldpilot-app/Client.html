@@ -2,9 +2,12 @@
 const AUTO_SYNC_MS = 1 * 60 * 1000;
 const QUEUE_REFRESH_MS = 60 * 1000;
 const QUEUE_LOOKAHEAD_MS = 24 * 60 * 60 * 1000;
+const HEARTBEAT_STALE_MS = 2 * 60 * 1000;
 
 const state = {
   currentUser: '',
+  isAdmin: false,
+  customerAdmin: null,
   campaigns: [],
   selectedCampaignId: 'default',
   leads: [],
@@ -17,6 +20,8 @@ const state = {
   syncInFlight: false,
   pendingSyncOptions: null,
   dataLoadInFlight: false,
+  automaticCheckInFlight: false,
+  lastAutomaticCheckAt: 0,
   fastMutationVersion: 0,
   fastMutationsInFlight: 0,
   fastMutationRefreshNeeded: false,
@@ -26,7 +31,7 @@ const state = {
 const panels = {};
 
 document.addEventListener('DOMContentLoaded', () => {
-  ['dashboard', 'leads', 'sequence', 'queue', 'settings'].forEach((tab) => {
+  ['dashboard', 'leads', 'sequence', 'queue', 'settings', 'admin'].forEach((tab) => {
     panels[tab] = document.querySelector(`#tab-${tab}`);
   });
 
@@ -64,6 +69,8 @@ function loadData(options = {}) {
 
 function applyData(data) {
   state.currentUser = data.currentUser || 'signed-in sender';
+  state.isAdmin = Boolean(data.isAdmin);
+  state.customerAdmin = data.customerAdmin || state.customerAdmin;
   const campaigns = data.campaigns && data.campaigns.length
     ? data.campaigns
     : [{ campaignId: 'default', name: 'Default Campaign', status: 'active', automationStatus: 'manual', stopOnReply: true }];
@@ -84,7 +91,11 @@ function applyData(data) {
   state.stats = data.stats || { dueToday: 0, sent: 0, replies: 0, paused: 0 };
   restoreCampaignDrafts();
   document.querySelector('#active-user').textContent = state.currentUser;
+  const adminNav = document.querySelector('#admin-nav');
+  if (adminNav) adminNav.hidden = !state.isAdmin;
+  if (!state.isAdmin && activeTabId() === 'admin') setActiveTab('dashboard');
   render();
+  maybeRunOpenAppAutomation();
 }
 
 function runFastMutation(options) {
@@ -137,7 +148,8 @@ function snapshotFastState() {
     settings: cloneFastData(state.settings),
     triggerStatus: cloneFastData(state.triggerStatus),
     campaignStats: cloneFastData(state.campaignStats),
-    stats: cloneFastData(state.stats)
+    stats: cloneFastData(state.stats),
+    customerAdmin: cloneFastData(state.customerAdmin)
   };
 }
 
@@ -151,6 +163,7 @@ function restoreFastState(snapshot) {
   state.triggerStatus = snapshot.triggerStatus;
   state.campaignStats = snapshot.campaignStats;
   state.stats = snapshot.stats;
+  state.customerAdmin = snapshot.customerAdmin;
   render();
 }
 
@@ -175,6 +188,7 @@ function mergeFastResponse(data) {
   if (data.deletedLeadIds) applyOptimisticDeleteLeads(data.deletedLeadIds);
   if (data.settings) state.settings = { ...state.settings, ...data.settings };
   if (data.triggerStatus) state.triggerStatus = data.triggerStatus;
+  if (data.admin) state.customerAdmin = data.admin;
   render();
 }
 
@@ -190,7 +204,8 @@ function setActiveTabIfStillOn(startedTab, targetTab) {
 
 function startAutoReplySync() {
   setInterval(() => {
-    if (state.triggerStatus?.installed) return;
+    if (maybeRunOpenAppAutomation()) return;
+    if (backgroundHeartbeatIsFresh()) return;
     syncReplies({ silent: true });
   }, AUTO_SYNC_MS);
 }
@@ -198,8 +213,51 @@ function startAutoReplySync() {
 function startQueueCountdown() {
   setInterval(() => {
     renderQueue();
-    if (state.triggerStatus?.installed) loadData({ silent: true });
+    if (state.triggerStatus?.installed || state.automaticCheckInFlight) loadData({ silent: true });
   }, QUEUE_REFRESH_MS);
+}
+
+function backgroundHeartbeatIsFresh(now = Date.now()) {
+  if (!state.triggerStatus?.installed) return false;
+  const heartbeatAt = new Date(state.settings.lastHeartbeatAt || '').getTime();
+  return Number.isFinite(heartbeatAt) && now - heartbeatAt < HEARTBEAT_STALE_MS;
+}
+
+function hasDueAutomaticEnrollment(now = Date.now()) {
+  const automaticCampaignIds = new Set(state.campaigns
+    .filter((campaign) => normalizeCampaignAutomation(campaign.automationStatus) === 'automatic')
+    .map((campaign) => String(campaign.campaignId)));
+  return state.enrollments.some((enrollment) =>
+    automaticCampaignIds.has(String(enrollment.campaignId))
+      && isSendableLead(enrollment)
+      && nextSendTimeFor(enrollment) > 0
+      && nextSendTimeFor(enrollment) <= now
+  );
+}
+
+function maybeRunOpenAppAutomation(now = Date.now()) {
+  if (!hasDueAutomaticEnrollment(now) || backgroundHeartbeatIsFresh(now)) return false;
+  if (state.automaticCheckInFlight || now - state.lastAutomaticCheckAt < 30000) return true;
+
+  state.automaticCheckInFlight = true;
+  state.lastAutomaticCheckAt = now;
+  google.script.run
+    .withSuccessHandler((result) => {
+      state.automaticCheckInFlight = false;
+      const summary = result && result.sendSummary;
+      if (summary && (summary.failed || summary.paused || summary.skipped)) {
+        showError((summary.errors && summary.errors[0]) || 'Automatic sending could not finish.');
+      } else if (summary && summary.sent) {
+        showNotice(`Automatically sent ${summary.sent} email${summary.sent === 1 ? '' : 's'}.`);
+      }
+      loadData({ silent: true });
+    })
+    .withFailureHandler((error) => {
+      state.automaticCheckInFlight = false;
+      showError(error);
+    })
+    .outreachHeartbeat();
+  return true;
 }
 
 async function handleCsvImport(event) {
@@ -260,6 +318,12 @@ function handleActionClick(event) {
   if (event.target.dataset.assignLeadBucket) assignSelectedCampaign(event.target.dataset.assignLeadBucket);
   if (event.target.dataset.deleteLeadBucket) deleteSelectedLeads(event.target.dataset.deleteLeadBucket);
   if (event.target.id === 'save-settings') saveSettings();
+  if (event.target.id === 'invite-customer') inviteCustomerFromAdmin();
+  if (event.target.dataset.copyCustomerLink) copyCustomerAppLink(event.target.dataset.copyCustomerLink);
+  if (event.target.dataset.customerAccess) {
+    const [status, email] = event.target.dataset.customerAccess.split(':');
+    changeCustomerAccess(email, status);
+  }
   if (event.target.dataset.campaignCard) {
     state.selectedCampaignId = event.target.dataset.campaignCard;
     renderSequence();
@@ -830,8 +894,10 @@ async function deleteSelectedLeads(bucket) {
 function saveSettings() {
   const settings = {
     includeUnsubscribeFooter: document.querySelector('#include-unsubscribe-footer')?.checked ? 'true' : 'false',
-    unsubscribeBaseUrl: document.querySelector('#unsubscribe-base-url')?.value || ''
+    physicalAddress: document.querySelector('#physical-address')?.value?.trim() || ''
   };
+  const unsubscribeInput = document.querySelector('#unsubscribe-base-url');
+  if (unsubscribeInput) settings.unsubscribeBaseUrl = unsubscribeInput.value || '';
   runFastMutation({
     workingNotice: 'Settings saved. Syncing...',
     successNotice: 'Settings saved.',
@@ -841,6 +907,77 @@ function saveSettings() {
     },
     serverCall: (runner) => runner.saveSettings(settings)
   });
+}
+
+async function inviteCustomerFromAdmin() {
+  const email = await showTextInputDialog({
+    title: 'Add customer',
+    message: 'ColdPilot will create their private workspace and customer-specific link. ColdPilot will not send an invitation email.',
+    label: 'Google account email',
+    placeholder: 'customer@company.com',
+    confirmText: 'Create access'
+  });
+  if (!email || !String(email).trim()) return;
+
+  showNotice('Creating the customer workspace...');
+  google.script.run
+    .withSuccessHandler((result) => {
+      state.customerAdmin = result.admin || state.customerAdmin;
+      renderAdmin();
+      showNotice('Workspace created. Copy this customer\'s link from their row when you are ready to share it.');
+    })
+    .withFailureHandler(showError)
+    .inviteCustomer(String(email).trim());
+}
+
+async function changeCustomerAccess(email, status) {
+  const nextStatus = status === 'active' ? 'active' : 'revoked';
+  if (nextStatus === 'revoked') {
+    const confirmed = await showConfirmDialog({
+      title: `Revoke ${email}?`,
+      message: 'Their dashboard access and automatic sending will stop.',
+      detail: 'Their workspace data is preserved and can be restored later.',
+      confirmText: 'Revoke access',
+      danger: true
+    });
+    if (!confirmed) return;
+  }
+
+  showNotice(nextStatus === 'active' ? 'Restoring customer access...' : 'Revoking customer access...');
+  google.script.run
+    .withSuccessHandler((result) => {
+      state.customerAdmin = result.admin || state.customerAdmin;
+      renderAdmin();
+      const label = nextStatus === 'active' ? 'restored' : 'revoked';
+      showNotice(`Customer access ${label}.${result.sharingWarning ? ` ${result.sharingWarning}` : ''}`);
+    })
+    .withFailureHandler(showError)
+    .updateCustomerAccess(email, nextStatus);
+}
+
+async function copyCustomerAppLink(email) {
+  const customer = (state.customerAdmin?.customers || [])
+    .find((item) => item.email === email);
+  const accessUrl = customer && customer.accessUrl;
+  if (!accessUrl) {
+    showError('This customer link is not available yet.');
+    return;
+  }
+
+  try {
+    await navigator.clipboard.writeText(accessUrl);
+  } catch (error) {
+    const input = document.createElement('textarea');
+    input.value = accessUrl;
+    input.setAttribute('readonly', '');
+    input.style.position = 'fixed';
+    input.style.opacity = '0';
+    document.body.appendChild(input);
+    input.select();
+    document.execCommand('copy');
+    input.remove();
+  }
+  showNotice(`Customer link copied for ${email}.`);
 }
 
 function setActiveTab(tab) {
@@ -858,6 +995,7 @@ function render(options = {}) {
   if (options.forceSequence || !hasUnsavedCampaignDraft()) renderSequence();
   renderQueue();
   renderSettings();
+  renderAdmin();
 }
 
 function renderDashboard() {
@@ -1258,7 +1396,11 @@ function isArchivedLead(lead) {
 }
 
 function renderSettings() {
-  const engineText = state.triggerStatus.installed ? 'Active for automatic campaigns' : 'Ready when an Automatic campaign is saved';
+  const engineText = backgroundHeartbeatIsFresh()
+    ? 'Background worker active'
+    : state.triggerStatus.installed
+      ? 'Background worker delayed - open app fallback active'
+      : 'Open app fallback active';
   panels.settings.innerHTML = `
     <div class="settings-grid">
       <article class="sender-card">
@@ -1269,15 +1411,20 @@ function renderSettings() {
       <article class="sender-card">
         <h3>Automation engine</h3>
         <p>${escapeHtml(engineText)}</p>
-        <p class="muted">Automatic campaigns prepare their own recurring checks. No customer setup is needed.</p>
+        <p class="muted">When a background check is delayed, the open dashboard immediately processes due automatic emails.</p>
       </article>
       <article class="sender-card">
         <h3>Unsubscribe links</h3>
         <label class="check-label"><input id="include-unsubscribe-footer" type="checkbox" ${String(state.settings.includeUnsubscribeFooter || 'true') !== 'false' ? 'checked' : ''}> Add unsubscribe footer to every email</label>
-        <label>Public unsubscribe URL
-          <input id="unsubscribe-base-url" class="input-like" value="${escapeHtml(state.settings.unsubscribeBaseUrl || '')}" placeholder="https://script.google.com/macros/s/.../exec or AKfy...">
+        <label>Business mailing address
+          <input id="physical-address" class="input-like" value="${escapeHtml(state.settings.physicalAddress || '')}" placeholder="123 Market Street, City, State, ZIP">
         </label>
-        <p class="muted">When enabled, ColdPilot adds the unsubscribe footer to every campaign message. Paste the full public deployment URL or just its AKfy deployment ID.</p>
+        ${state.isAdmin ? `
+          <label>Public unsubscribe URL
+            <input id="unsubscribe-base-url" class="input-like" value="${escapeHtml(state.settings.unsubscribeBaseUrl || '')}" placeholder="https://script.google.com/macros/s/.../exec or AKfy...">
+          </label>
+          <p class="muted">This public deployment is used by every customer workspace.</p>
+        ` : '<p class="muted">The secure public unsubscribe service is managed by ColdPilot.</p>'}
         <button id="save-settings" type="button">Save settings</button>
       </article>
       <article class="sender-card">
@@ -1286,6 +1433,61 @@ function renderSettings() {
         <p class="muted">${escapeHtml(state.settings.lastHeartbeatError || 'No background error recorded')}</p>
       </article>
     </div>
+  `;
+}
+
+function renderAdmin() {
+  if (!panels.admin) return;
+  if (!state.isAdmin) {
+    panels.admin.innerHTML = '';
+    return;
+  }
+
+  const admin = state.customerAdmin || { customers: [], activeCount: 0, revokedCount: 0 };
+  const customers = admin.customers || [];
+  panels.admin.innerHTML = `
+    ${admin.unsubscribeReady ? '' : '<div class="notice active admin-warning">Set the public unsubscribe deployment URL in Settings before inviting customers.</div>'}
+    <div class="admin-summary">
+      ${metric('Active customers', admin.activeCount || 0)}
+      ${metric('Revoked customers', admin.revokedCount || 0)}
+    </div>
+    <section class="panel admin-access-panel">
+      <div class="section-head">
+        <div>
+          <h2>Customer access</h2>
+          <span class="muted">Create access, then copy that customer's private link when you are ready to share it.</span>
+        </div>
+        <button id="invite-customer" type="button">Add customer</button>
+      </div>
+      <div class="table-wrap">
+        <table class="customer-table">
+          <thead>
+            <tr>
+              <th>Customer</th>
+              <th>Status</th>
+              <th>Created</th>
+              <th>Customer link</th>
+              <th>Access</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${customers.map((customer) => `
+              <tr>
+                <td>${escapeHtml(customer.email)}</td>
+                <td><span class="status ${customer.status === 'active' ? 'status-replied' : 'status-unsubscribed'}">${escapeHtml(customer.status)}</span></td>
+                <td>${escapeHtml(customer.createdAt ? formatDateTime(customer.createdAt) : 'Unknown')}</td>
+                <td><button class="compact-button" data-copy-customer-link="${escapeHtml(customer.email)}" type="button" ${customer.accessUrl ? '' : 'disabled'}>Copy link</button></td>
+                <td class="customer-actions">
+                  ${customer.status === 'active'
+                    ? `<button class="danger-button compact-button" data-customer-access="revoked:${escapeHtml(customer.email)}" type="button">Revoke</button>`
+                    : `<button class="compact-button" data-customer-access="active:${escapeHtml(customer.email)}" type="button">Restore</button>`}
+                </td>
+              </tr>
+            `).join('') || '<tr><td colspan="5">No customers invited yet.</td></tr>'}
+          </tbody>
+        </table>
+      </div>
+    </section>
   `;
 }
 

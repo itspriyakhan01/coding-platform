@@ -245,7 +245,8 @@ h3 {
 #add-sequence-step,
 #assign-campaign,
 #install-trigger,
-#save-settings {
+#save-settings,
+#invite-customer {
   border-color: var(--nav);
   background: var(--nav);
   color: #ffffff;
@@ -367,6 +368,39 @@ h3 {
   align-items: center;
   flex-wrap: wrap;
   gap: 10px;
+}
+
+.admin-summary {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 22px;
+  max-width: 760px;
+}
+
+.admin-access-panel {
+  margin-top: 22px;
+}
+
+.admin-app-link {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: end;
+  gap: 12px;
+  margin-bottom: 20px;
+}
+
+.admin-app-link label {
+  min-width: 0;
+}
+
+.customer-table {
+  min-width: 720px;
+}
+
+.customer-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
 }
 
 .lead-box-grid {
@@ -862,6 +896,7 @@ th {
 
   .metric-grid,
   .settings-grid,
+  .admin-summary,
   .campaign-list,
   .lead-box-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -947,8 +982,13 @@ th {
 
   .metric-grid,
   .settings-grid,
+  .admin-summary,
   .sequence-grid,
   .campaign-list {
+    grid-template-columns: 1fr;
+  }
+
+  .admin-app-link {
     grid-template-columns: 1fr;
   }
 }

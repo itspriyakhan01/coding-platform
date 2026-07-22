@@ -4,8 +4,17 @@ const REPLY_SYNC_MINUTES = 1;
 const REPLY_SEARCH_OVERLAP_MINUTES = 2;
 const SEND_CLAIM_STALE_MINUTES = 10;
 const PENDING_UNSUBSCRIBE_PREFIX = 'pendingUnsubscribe:';
+const ADMIN_EMAIL_PROPERTY = 'coldPilotAdminEmail';
+const TENANT_PROPERTY_PREFIX = 'coldPilotTenant:';
+const UNSUBSCRIBE_SECRET_PROPERTY = 'coldPilotUnsubscribeSecret';
+const DASHBOARD_URL_PROPERTY = 'coldPilotDashboardUrl';
+const UNSUBSCRIBE_URL_PROPERTY = 'coldPilotUnsubscribeUrl';
+const DEFAULT_DASHBOARD_URL = 'https://script.google.com/macros/s/AKfycbxFBXOwZmK_v-TMyCHdPtKOLtouoZAMdV22X8FwPX8dbsYVLutWetN_WIUaP1CMijGjag/exec';
+const DEFAULT_UNSUBSCRIBE_URL = 'https://script.google.com/macros/s/AKfycbz6YCs0V4KLNETtRvkx53rAwrtHmAXTQoVljoOQW-zV5eSdZ8_vDKh6OXOPzmm63-qgTg/exec';
+const PUBLIC_UNSUBSCRIBE_ONLY = false;
 const LOCK_WAIT_SLICE_MS = 10000;
 const LOCK_WAIT_ATTEMPTS = 9;
+let ACTIVE_TENANT_CONTEXT = null;
 
 const TABLES = {
   leads: {
@@ -47,10 +56,15 @@ function doGet(e) {
     return renderUnsubscribeConfirmationPage_(e.parameter.unsubscribe);
   }
 
-  return HtmlService.createTemplateFromFile('Index')
-    .evaluate()
-    .setTitle('ColdPilot')
-    .setXFrameOptionsMode(HtmlService.XFrameOptionsMode.ALLOWALL);
+  try {
+    const tenant = assertCustomerAccess_();
+    assertMatchingCustomerLink_(e, tenant);
+    return HtmlService.createTemplateFromFile('Index')
+      .evaluate()
+      .setTitle('ColdPilot');
+  } catch (error) {
+    return renderAccessDeniedPage_(error);
+  }
 }
 
 function doPost(e) {
@@ -58,22 +72,191 @@ function doPost(e) {
   return renderUnsubscribePage_(confirmUnsubscribe(token));
 }
 
-function confirmUnsubscribe(leadId) {
-  const token = String(leadId || '').trim();
-  if (!token) return handleUnsubscribe_(token);
+function confirmUnsubscribe(value) {
+  const token = String(value || '').trim();
+  const target = resolveUnsubscribeTarget_(token);
+  if (!target) return unsubscribeNotFoundResult_();
 
-  markPendingUnsubscribe_(token);
-  const result = handleUnsubscribe_(token);
-  clearPendingUnsubscribe_(token);
+  markPendingUnsubscribe_(target);
+  const result = withTenantContext_(target.tenant, () => handleUnsubscribe_(target.leadId));
+  clearPendingUnsubscribe_(target);
   return result;
 }
 
-function include(filename) {
+function include_(filename) {
   return HtmlService.createHtmlOutputFromFile(filename).getContent();
 }
 
-function setupDatabase() {
+function getCustomerAdminData() {
+  assertOwnerAccess_();
+  return getCustomerAdminData_();
+}
+
+function inviteCustomer(email) {
+  const ownerTenant = assertOwnerAccess_();
+  const customerEmail = normalizeEmail_(email);
+  if (!isValidRecipientEmail_(customerEmail)) throw new Error('Enter a valid Google account email.');
+  if (customerEmail === ownerTenant.email) throw new Error('The owner account already has access.');
+
   return withScriptLock_(() => {
+    if (!rememberDashboardUrl_()) {
+      throw new Error('Open the production ColdPilot dashboard before inviting customers.');
+    }
+    if (!getGlobalUnsubscribeUrl_()) {
+      throw new Error('Set the public unsubscribe deployment URL in Settings before inviting customers.');
+    }
+    let tenant = getTenantByEmail_(customerEmail);
+    if (!tenant) {
+      const ownerSettings = objectFromSettings_(readObjects_('Settings'));
+      const unsubscribeUrl = getGlobalUnsubscribeUrl_()
+        || normalizeWebAppBaseUrl_(ownerSettings.unsubscribeBaseUrl);
+      const spreadsheet = SpreadsheetApp.create(`ColdPilot - ${customerEmail}`);
+      const now = new Date().toISOString();
+      tenant = {
+        tenantId: Utilities.getUuid(),
+        email: customerEmail,
+        status: 'active',
+        spreadsheetId: spreadsheet.getId(),
+        createdAt: now,
+        updatedAt: now,
+        revokedAt: '',
+        role: 'customer'
+      };
+
+      try {
+        spreadsheet.addEditor(customerEmail);
+        withTenantContext_(tenant, () => {
+          resetDatabase_();
+          if (unsubscribeUrl) {
+            setSetting_('unsubscribeBaseUrl', unsubscribeUrl);
+          }
+        });
+        saveTenant_(tenant);
+      } catch (error) {
+        throw new Error(`Customer workspace could not be created: ${error.message || error}`);
+      }
+    } else {
+      SpreadsheetApp.openById(tenant.spreadsheetId).addEditor(customerEmail);
+      tenant.status = 'active';
+      tenant.revokedAt = '';
+      tenant.updatedAt = new Date().toISOString();
+      saveTenant_(tenant);
+    }
+
+    return {
+      ok: true,
+      customerLink: getCustomerAccessUrl_(tenant),
+      admin: getCustomerAdminData_()
+    };
+  });
+}
+
+function updateCustomerAccess(email, status) {
+  assertOwnerAccess_();
+  const customerEmail = normalizeEmail_(email);
+  const requestedStatus = status === 'active' ? 'active' : 'revoked';
+  if (customerEmail === getAdminEmail_()) throw new Error('The owner account cannot be revoked.');
+
+  return withScriptLock_(() => {
+    const tenant = getTenantByEmail_(customerEmail);
+    if (!tenant) throw new Error('Customer not found.');
+    const spreadsheet = SpreadsheetApp.openById(tenant.spreadsheetId);
+    let sharingWarning = '';
+
+    try {
+      if (requestedStatus === 'active') {
+        spreadsheet.addEditor(customerEmail);
+      } else {
+        spreadsheet.removeEditor(customerEmail);
+      }
+    } catch (error) {
+      sharingWarning = error && error.message ? error.message : String(error);
+      if (requestedStatus === 'active') {
+        throw new Error(`Access could not be restored: ${sharingWarning}`);
+      }
+    }
+
+    tenant.status = requestedStatus;
+    tenant.revokedAt = requestedStatus === 'revoked' ? new Date().toISOString() : '';
+    tenant.updatedAt = new Date().toISOString();
+    saveTenant_(tenant);
+    return {
+      ok: true,
+      status: requestedStatus,
+      sharingWarning: sharingWarning,
+      admin: getCustomerAdminData_()
+    };
+  });
+}
+
+function getCustomerAdminData_() {
+  const owner = ensureOwnerTenant_();
+  const appUrl = rememberDashboardUrl_();
+  const unsubscribeUrl = getGlobalUnsubscribeUrl_();
+  const customers = listTenants_()
+    .filter((tenant) => tenant.email !== owner.email)
+    .sort((left, right) => String(right.createdAt || '').localeCompare(String(left.createdAt || '')))
+    .map((tenant) => ({
+      tenantId: tenant.tenantId,
+      email: tenant.email,
+      status: tenant.status,
+      createdAt: tenant.createdAt || '',
+      updatedAt: tenant.updatedAt || '',
+      revokedAt: tenant.revokedAt || '',
+      spreadsheetId: tenant.spreadsheetId,
+      accessUrl: getCustomerAccessUrl_(tenant, appUrl)
+    }));
+  return {
+    appUrl: appUrl,
+    unsubscribeUrl: unsubscribeUrl,
+    unsubscribeReady: Boolean(unsubscribeUrl),
+    ownerEmail: owner.email,
+    customers: customers,
+    activeCount: customers.filter((tenant) => tenant.status === 'active').length,
+    revokedCount: customers.filter((tenant) => tenant.status === 'revoked').length
+  };
+}
+
+function getCustomerAccessUrl_(tenant, dashboardUrl) {
+  const appUrl = normalizeWebAppBaseUrl_(dashboardUrl || rememberDashboardUrl_());
+  const tenantId = String(tenant && tenant.tenantId || '').trim();
+  if (!appUrl || !tenantId) return '';
+  return `${appUrl}?customer=${encodeURIComponent(tenantId)}`;
+}
+
+function assertMatchingCustomerLink_(event, tenant) {
+  const requestedTenantId = String(event && event.parameter && event.parameter.customer || '').trim();
+  if (!requestedTenantId || tenant.role === 'owner') return;
+  if (requestedTenantId !== String(tenant.tenantId || '')) {
+    throw new Error('Access denied. This customer link belongs to a different ColdPilot workspace.');
+  }
+}
+
+function rememberDashboardUrl_() {
+  const properties = PropertiesService.getScriptProperties();
+  const storedUrl = normalizeWebAppBaseUrl_(properties.getProperties()[DASHBOARD_URL_PROPERTY]);
+  if (storedUrl) return storedUrl;
+  if (DEFAULT_DASHBOARD_URL) {
+    properties.setProperty(DASHBOARD_URL_PROPERTY, DEFAULT_DASHBOARD_URL);
+    return DEFAULT_DASHBOARD_URL;
+  }
+  const currentUrl = getPublishedWebAppUrl_();
+  if (/\/exec(?:$|\?)/.test(String(currentUrl || ''))) {
+    properties.setProperty(DASHBOARD_URL_PROPERTY, currentUrl);
+    return currentUrl;
+  }
+  return String(properties.getProperties()[DASHBOARD_URL_PROPERTY] || currentUrl || '');
+}
+
+function setupDatabase() {
+  assertCustomerAccess_();
+  return withScriptLock_(() => {
+  resetDatabase_();
+  return getBootstrapData();
+  });
+}
+
+function resetDatabase_() {
   const ss = getSpreadsheet_();
 
   Object.keys(TABLES).forEach((key) => {
@@ -93,7 +276,7 @@ function setupDatabase() {
       scheduledAt: '',
       threadMode: 'new',
       subject: 'quick idea for {{company}}',
-      body: 'Hi {{firstName}},\n\n{{intro}}. I had a quick idea that may help your team book cleaner outbound tests.\n\nOpen to a short note?\n\nReply unsubscribe if you do not want more notes.'
+      body: 'Hi {{firstName}},\n\n{{intro}}. I had a quick idea that may help your team book cleaner outbound tests.\n\nOpen to a short note?'
     },
     {
       campaignId: 'default',
@@ -103,7 +286,7 @@ function setupDatabase() {
       scheduledAt: '',
       threadMode: 'followup',
       subject: 'worth a look?',
-      body: 'Hi {{firstName}},\n\nBumping this in case it got buried. Happy to send the two-minute version.\n\nReply unsubscribe if you do not want more notes.'
+      body: 'Hi {{firstName}},\n\nBumping this in case it got buried. Happy to send the two-minute version.'
     },
     {
       campaignId: 'default',
@@ -113,7 +296,7 @@ function setupDatabase() {
       scheduledAt: '',
       threadMode: 'followup',
       subject: 'closing the loop',
-      body: 'Hi {{firstName}},\n\nLast note from me. If this is not useful right now, I will close the loop here.\n\nReply unsubscribe if you do not want more notes.'
+      body: 'Hi {{firstName}},\n\nLast note from me. If this is not useful right now, I will close the loop here.'
     }
   ]);
 
@@ -131,7 +314,7 @@ function setupDatabase() {
     { key: 'outreachTriggerMinutes', value: '' },
     { key: 'includeUnsubscribeFooter', value: 'true' },
     { key: 'unsubscribeBaseUrl', value: '' },
-    { key: 'physicalAddress', value: 'Add your business mailing address here' },
+    { key: 'physicalAddress', value: '' },
     { key: 'lastHeartbeatAt', value: '' },
     { key: 'lastHeartbeatError', value: '' },
     { key: 'lastReplySyncAttemptAt', value: '' },
@@ -139,11 +322,10 @@ function setupDatabase() {
     { key: 'lastReplySyncError', value: '' }
   ]);
 
-  return getBootstrapData();
-  });
 }
 
 function getBootstrapData() {
+  const tenant = assertCustomerAccess_();
   ensureDatabase_();
   const campaigns = readObjects_('Campaigns').map((campaign) => ({
     ...campaign,
@@ -159,8 +341,17 @@ function getBootstrapData() {
   const triggerStatus = getTriggerStatus_();
   triggerStatus.error = automationEngineError;
   const settings = objectFromSettings_(readObjects_('Settings'));
+  settings.physicalAddress = normalizePhysicalAddress_(settings.physicalAddress);
+  const isAdmin = tenant.email === getAdminEmail_();
   return {
     currentUser: getCurrentUserEmail_(),
+    isAdmin: isAdmin,
+    customerAdmin: isAdmin ? getCustomerAdminData_() : null,
+    workspace: {
+      tenantId: tenant.tenantId,
+      spreadsheetId: tenant.spreadsheetId,
+      status: tenant.status
+    },
     campaigns: campaigns,
     leads: readObjects_('Leads').map((lead) => ({
       ...lead,
@@ -191,6 +382,7 @@ function getBootstrapData() {
 }
 
 function importLeads(leads, fallbackCampaignId) {
+  assertCustomerAccess_();
   return withScriptLock_(() => {
   ensureDatabase_();
   const campaigns = readObjects_('Campaigns');
@@ -233,10 +425,12 @@ function importLeads(leads, fallbackCampaignId) {
 }
 
 function saveSequence(sequence) {
+  assertCustomerAccess_();
   return saveCampaignSequence('default', 'Default Campaign', sequence);
 }
 
 function saveCampaignSequence(campaignId, campaignName, sequence, automationStatus, stopOnReply) {
+  assertCustomerAccess_();
   return withScriptLock_(() => {
   ensureDatabase_();
   const requestedCampaignId = String(campaignId || 'default');
@@ -282,6 +476,7 @@ function saveCampaignSequence(campaignId, campaignName, sequence, automationStat
 }
 
 function createCampaign(name) {
+  assertCustomerAccess_();
   return withScriptLock_(() => {
   ensureDatabase_();
   const campaign = upsertCampaign_('', name || 'New Campaign');
@@ -305,6 +500,7 @@ function createCampaign(name) {
 }
 
 function deleteCampaign(campaignId) {
+  assertCustomerAccess_();
   return withScriptLock_(() => {
   ensureDatabase_();
   const targetCampaignId = String(campaignId || '').trim();
@@ -373,6 +569,7 @@ function deleteCampaign(campaignId) {
 }
 
 function deleteLead(leadId) {
+  assertCustomerAccess_();
   return withScriptLock_(() => {
   ensureDatabase_();
   const targetLeadId = String(leadId || '').trim();
@@ -392,6 +589,7 @@ function deleteLead(leadId) {
 }
 
 function deleteLeads(leadIds) {
+  assertCustomerAccess_();
   return withScriptLock_(() => {
   ensureDatabase_();
   const selectedIds = new Set((leadIds || []).map(String).filter(Boolean));
@@ -414,6 +612,7 @@ function deleteLeads(leadIds) {
 }
 
 function assignCampaignToLeads(leadIds, campaignId) {
+  assertCustomerAccess_();
   return withScriptLock_(() => {
   ensureDatabase_();
   const campaigns = readObjects_('Campaigns');
@@ -467,10 +666,29 @@ function assignCampaignToLeads(leadIds, campaignId) {
 }
 
 function saveSettings(settings) {
+  const tenant = assertCustomerAccess_();
   return withScriptLock_(() => {
   ensureDatabase_();
-  Object.keys(settings || {}).forEach((key) => setSetting_(key, settings[key]));
-  return { ok: true, settings: settings || {} };
+  const nextSettings = { ...(settings || {}) };
+  if (Object.prototype.hasOwnProperty.call(nextSettings, 'physicalAddress')) {
+    nextSettings.physicalAddress = normalizePhysicalAddress_(nextSettings.physicalAddress);
+  }
+  if (tenant.email === getAdminEmail_() && Object.prototype.hasOwnProperty.call(nextSettings, 'unsubscribeBaseUrl')) {
+    const unsubscribeUrl = normalizeWebAppBaseUrl_(nextSettings.unsubscribeBaseUrl);
+    if (unsubscribeUrl) {
+      if (isDashboardWebAppUrl_(unsubscribeUrl)) {
+        throw new Error('The unsubscribe URL must use the public unsubscribe deployment, not the private dashboard URL.');
+      }
+      PropertiesService.getScriptProperties().setProperty(UNSUBSCRIBE_URL_PROPERTY, unsubscribeUrl);
+      nextSettings.unsubscribeBaseUrl = unsubscribeUrl;
+    }
+  } else if (Object.prototype.hasOwnProperty.call(nextSettings, 'unsubscribeBaseUrl')) {
+    nextSettings.unsubscribeBaseUrl = getGlobalUnsubscribeUrl_() || String(
+      objectFromSettings_(readObjects_('Settings')).unsubscribeBaseUrl || ''
+    );
+  }
+  Object.keys(nextSettings).forEach((key) => setSetting_(key, nextSettings[key]));
+  return { ok: true, settings: nextSettings };
   });
 }
 
@@ -522,6 +740,11 @@ function handleUnsubscribe_(leadId) {
 }
 
 function sendDueBatch(limit, options) {
+  assertCustomerAccess_();
+  return sendDueBatch_(limit, options);
+}
+
+function sendDueBatch_(limit, options) {
   const claims = claimDueSends_(limit, options);
   const summary = {
     claimed: claims.length,
@@ -570,6 +793,11 @@ function sendDueBatch(limit, options) {
 }
 
 function syncReplies(options) {
+  assertCustomerAccess_();
+  return syncReplies_(options);
+}
+
+function syncReplies_(options) {
   const snapshot = createReplySyncSnapshot_();
   const results = scanRecentReplies_(snapshot);
   mergeReplySyncResults_(results);
@@ -1230,6 +1458,7 @@ function messageMatchesTrackedLead_(message, threadId, tracker) {
 }
 
 function installOutreachTrigger() {
+  assertCustomerAccess_();
   return withScriptLock_(() => {
   ensureDatabase_();
   removeOutreachTriggers_();
@@ -1257,7 +1486,8 @@ function ensureAutomationEngineInstalled_(campaigns) {
 
   const triggers = getOutreachTriggers_();
   const settings = objectFromSettings_(readObjects_('Settings'));
-  if (triggers.length && Number(settings.outreachTriggerMinutes) === OUTREACH_TRIGGER_MINUTES) return;
+  if (hasHealthyOutreachTrigger_(triggers)
+      && Number(settings.outreachTriggerMinutes) === OUTREACH_TRIGGER_MINUTES) return;
 
   removeOutreachTriggers_();
   ScriptApp.newTrigger('outreachHeartbeat').timeBased().everyMinutes(OUTREACH_TRIGGER_MINUTES).create();
@@ -1269,7 +1499,7 @@ function ensureAutomationEngineInstalled_(campaigns) {
 
 function ensureOutreachTrigger_() {
   const triggers = getOutreachTriggers_();
-  if (triggers.length === 1) {
+  if (hasHealthyOutreachTrigger_(triggers)) {
     setSetting_('outreachTriggerMinutes', String(OUTREACH_TRIGGER_MINUTES));
     return;
   }
@@ -1279,6 +1509,7 @@ function ensureOutreachTrigger_() {
 }
 
 function removeOutreachTrigger() {
+  assertCustomerAccess_();
   return withScriptLock_(() => {
   ensureDatabase_();
   removeOutreachTriggers_();
@@ -1289,7 +1520,14 @@ function removeOutreachTrigger() {
   });
 }
 
-function outreachHeartbeat() {
+function outreachHeartbeat(e) {
+  if (!isVerifiedOutreachTriggerEvent_(e, 'outreachHeartbeat')) assertCustomerAccess_();
+  return outreachHeartbeat_();
+}
+
+function outreachHeartbeat_() {
+  const tenant = assertExecutionTenantAccess_();
+  if (!tenant) return { ok: false, revoked: true };
   ensureDatabase_();
   const now = new Date().toISOString();
   const settings = objectFromSettings_(readObjects_('Settings'));
@@ -1300,7 +1538,7 @@ function outreachHeartbeat() {
   // Campaign automation is authoritative. The legacy global setting must never
   // silently disable campaigns that the user explicitly marked Automatic.
   try {
-    const result = sendDueBatch(null, {
+    const result = sendDueBatch_(null, {
       automatedOnly: true,
       skipBootstrap: true
     });
@@ -1317,7 +1555,7 @@ function outreachHeartbeat() {
   // frequent and cursor-based so an idle app does not burn the daily Gmail quota.
   if (isReplySyncDue_(settings.lastReplySyncAttemptAt || settings.lastReplySyncAt, new Date(now))) {
     try {
-      syncReplies({ skipBootstrap: true });
+      syncReplies_({ skipBootstrap: true });
       setSetting_('lastReplySyncAt', now);
       setSetting_('lastReplySyncError', '');
     } catch (error) {
@@ -1333,6 +1571,7 @@ function outreachHeartbeat() {
 }
 
 function sendInboxReply(replyId, body) {
+  assertCustomerAccess_();
   if (!body || !String(body).trim()) throw new Error('Reply body is empty.');
   const messageBody = String(body).trim();
   const htmlBody = messageBody.replace(/\n/g, '<br>');
@@ -1486,7 +1725,9 @@ function uniqueReplyLeadIds_(replies, leads) {
 }
 
 function withScriptLock_(callback) {
-  const lock = LockService.getScriptLock();
+  const lock = LockService.getUserLock
+    ? LockService.getUserLock()
+    : LockService.getScriptLock();
   let acquired = false;
   for (let attempt = 0; attempt < LOCK_WAIT_ATTEMPTS && !acquired; attempt += 1) {
     if (lock.tryLock) {
@@ -1549,7 +1790,7 @@ function ensureDefaultRows_() {
   ensureSetting_('outreachTriggerMinutes', '');
   ensureSetting_('includeUnsubscribeFooter', 'true');
   ensureSetting_('unsubscribeBaseUrl', '');
-  ensureSetting_('physicalAddress', 'Add your business mailing address here');
+  ensureSetting_('physicalAddress', '');
   ensureSetting_('lastHeartbeatAt', '');
   ensureSetting_('lastHeartbeatError', '');
   ensureSetting_('lastReplySyncAttemptAt', '');
@@ -1893,7 +2134,25 @@ function getTriggerStatus_() {
 
 function getOutreachTriggers_() {
   return ScriptApp.getProjectTriggers()
-    .filter((trigger) => trigger.getHandlerFunction && trigger.getHandlerFunction() === 'outreachHeartbeat');
+    .filter((trigger) => trigger.getHandlerFunction
+      && ['outreachHeartbeat_', 'outreachHeartbeat'].includes(trigger.getHandlerFunction()));
+}
+
+function hasHealthyOutreachTrigger_(triggers) {
+  return triggers.length === 1
+    && triggers[0].getHandlerFunction
+    && triggers[0].getHandlerFunction() === 'outreachHeartbeat';
+}
+
+function isVerifiedOutreachTriggerEvent_(event, handlerName) {
+  const triggerUid = String(event && event.triggerUid || '').trim();
+  if (!triggerUid) return false;
+  return ScriptApp.getProjectTriggers().some((trigger) =>
+    trigger.getHandlerFunction
+    && trigger.getUniqueId
+    && trigger.getHandlerFunction() === handlerName
+    && String(trigger.getUniqueId()) === triggerUid
+  );
 }
 
 function removeOutreachTriggers_() {
@@ -1947,6 +2206,31 @@ function renderUnsubscribePage_(result) {
   `);
 }
 
+function renderAccessDeniedPage_(error) {
+  const message = error && error.message
+    ? error.message
+    : 'This Google account has not been invited to ColdPilot.';
+  return HtmlService.createHtmlOutput(`
+    <!doctype html>
+    <html lang="en">
+      <head>
+        <meta charset="UTF-8">
+        <meta name="viewport" content="width=device-width, initial-scale=1.0">
+        <title>Access denied</title>
+      </head>
+      <body style="margin:0;background:#f5f7fb;color:#172033;font-family:Arial,sans-serif;">
+        <main style="min-height:100vh;display:grid;place-items:center;padding:24px;box-sizing:border-box;">
+          <section style="width:min(460px,100%);background:#fff;border:1px solid #dbe3ef;border-radius:8px;padding:32px;box-sizing:border-box;box-shadow:0 18px 50px rgba(23,32,51,.10);">
+            <p style="margin:0 0 8px;color:#b42318;font-size:13px;font-weight:800;text-transform:uppercase;">Private dashboard</p>
+            <h1 style="margin:0 0 12px;font-size:30px;line-height:1.15;">Access denied</h1>
+            <p style="margin:0;color:#667085;font-size:16px;line-height:1.6;">${escapeHtml_(message)}</p>
+          </section>
+        </main>
+      </body>
+    </html>
+  `).setTitle('Access denied');
+}
+
 function renderUnsubscribeConfirmationPage_(leadId) {
   const token = String(leadId || '').trim();
   if (!token) {
@@ -1957,7 +2241,7 @@ function renderUnsubscribeConfirmationPage_(leadId) {
     });
   }
 
-  const postUrl = getPublishedWebAppUrl_();
+  const postUrl = getGlobalUnsubscribeUrl_();
 
   return HtmlService.createHtmlOutput(`
     <!doctype html>
@@ -2029,8 +2313,9 @@ function appendComplianceFooter_(lead, body, htmlBody, settings) {
     };
   }
 
+  const messageBody = stripLegacyUnsubscribePrompt_(body);
   const unsubscribeUrl = getUnsubscribeUrl_(lead, settings);
-  const address = String(settings.physicalAddress || '').trim();
+  const address = normalizePhysicalAddress_(settings.physicalAddress);
   const plainFooter = unsubscribeUrl
     ? `\n\n--\nUnsubscribe: ${unsubscribeUrl}${address ? `\nMailing address: ${address}` : ''}`
     : `\n\n--\nReply unsubscribe if you do not want more notes.${address ? `\nMailing address: ${address}` : ''}`;
@@ -2048,10 +2333,32 @@ function appendComplianceFooter_(lead, body, htmlBody, settings) {
       </div>
     `;
 
+  const messageHtml = htmlBody || plainTextEmailHtml_(messageBody);
   return {
-    body: `${body || ''}${plainFooter}`,
-    htmlBody: htmlBody ? appendHtmlFooter_(htmlBody, htmlFooter) : ''
+    body: `${messageBody}${plainFooter}`,
+    htmlBody: appendHtmlFooter_(messageHtml, htmlFooter)
   };
+}
+
+function stripLegacyUnsubscribePrompt_(body) {
+  return String(body || '').replace(
+    /\s*Reply unsubscribe if you do not want more notes\.\s*$/i,
+    ''
+  );
+}
+
+function normalizePhysicalAddress_(value) {
+  const address = String(value || '').trim();
+  return address.toLowerCase() === 'add your business mailing address here'
+    ? ''
+    : address;
+}
+
+function plainTextEmailHtml_(body) {
+  const content = escapeHtml_(String(body || ''))
+    .replace(/\r\n?/g, '\n')
+    .replace(/\n/g, '<br>');
+  return `<div style="font-family:Arial,Helvetica,sans-serif;font-size:15px;line-height:1.6;color:#172033;">${content}</div>`;
 }
 
 function appendHtmlFooter_(html, footer) {
@@ -2061,10 +2368,44 @@ function appendHtmlFooter_(html, footer) {
 }
 
 function getUnsubscribeUrl_(lead, settings) {
-  const configuredUrl = normalizeWebAppBaseUrl_(settings.unsubscribeBaseUrl);
-  const url = configuredUrl || getPublishedWebAppUrl_();
+  const url = getGlobalUnsubscribeUrl_()
+    || normalizeWebAppBaseUrl_(settings.unsubscribeBaseUrl);
   if (!url) return '';
-  return appendQueryParam_(url, 'unsubscribe', String(lead.id || ''));
+  return appendQueryParam_(url, 'unsubscribe', createUnsubscribeToken_(lead.id));
+}
+
+function getGlobalUnsubscribeUrl_() {
+  const properties = PropertiesService.getScriptProperties();
+  const existing = normalizeWebAppBaseUrl_(properties.getProperties()[UNSUBSCRIBE_URL_PROPERTY]);
+  if (existing && !isDashboardWebAppUrl_(existing)) return existing;
+
+  const fallback = normalizeWebAppBaseUrl_(DEFAULT_UNSUBSCRIBE_URL);
+  if (fallback && !isDashboardWebAppUrl_(fallback)) {
+    properties.setProperty(UNSUBSCRIBE_URL_PROPERTY, fallback);
+    return fallback;
+  }
+
+  const tenant = ACTIVE_TENANT_CONTEXT;
+  if (!tenant || tenant.email !== getAdminEmail_()) return '';
+  try {
+    const settings = objectFromSettings_(readObjects_('Settings'));
+    const ownerUrl = normalizeWebAppBaseUrl_(settings.unsubscribeBaseUrl);
+    if (!ownerUrl || isDashboardWebAppUrl_(ownerUrl)) return '';
+    properties.setProperty(UNSUBSCRIBE_URL_PROPERTY, ownerUrl);
+    return ownerUrl;
+  } catch (error) {
+    return '';
+  }
+}
+
+function isDashboardWebAppUrl_(value) {
+  const normalized = normalizeWebAppBaseUrl_(value);
+  if (!normalized) return false;
+
+  const properties = PropertiesService.getScriptProperties().getProperties();
+  const configured = normalizeWebAppBaseUrl_(properties[DASHBOARD_URL_PROPERTY]);
+  const fallback = normalizeWebAppBaseUrl_(DEFAULT_DASHBOARD_URL);
+  return Boolean((configured && normalized === configured) || (fallback && normalized === fallback));
 }
 
 function normalizeWebAppBaseUrl_(value) {
@@ -2078,7 +2419,7 @@ function normalizeWebAppBaseUrl_(value) {
 }
 
 function getPublishedWebAppUrl_() {
-  if (!ScriptApp.getService) return '';
+  if (typeof ScriptApp === 'undefined' || !ScriptApp.getService) return '';
   const service = ScriptApp.getService();
   return service && service.getUrl ? service.getUrl() : '';
 }
@@ -2108,24 +2449,110 @@ function addSuppression_(email, reason, now) {
   }]);
 }
 
-function markPendingUnsubscribe_(leadId) {
+function markPendingUnsubscribe_(target) {
+  const pending = normalizePendingUnsubscribeTarget_(target);
   PropertiesService.getScriptProperties().setProperty(
-    `${PENDING_UNSUBSCRIBE_PREFIX}${String(leadId)}`,
+    pendingUnsubscribeKeyForTarget_(pending),
     new Date().toISOString()
   );
 }
 
-function clearPendingUnsubscribe_(leadId) {
+function clearPendingUnsubscribe_(target) {
+  const pending = normalizePendingUnsubscribeTarget_(target);
   PropertiesService.getScriptProperties().deleteProperty(
-    `${PENDING_UNSUBSCRIBE_PREFIX}${String(leadId)}`
+    pendingUnsubscribeKeyForTarget_(pending)
   );
 }
 
 function pendingUnsubscribeIds_() {
+  const tenant = ACTIVE_TENANT_CONTEXT || assertExecutionTenantAccess_();
+  if (!tenant) return new Set();
+  const tenantPrefix = `${PENDING_UNSUBSCRIBE_PREFIX}${tenant.tenantId}:`;
   const properties = PropertiesService.getScriptProperties().getProperties();
   return new Set(Object.keys(properties)
-    .filter((key) => key.startsWith(PENDING_UNSUBSCRIBE_PREFIX))
-    .map((key) => key.slice(PENDING_UNSUBSCRIBE_PREFIX.length)));
+    .filter((key) => key.startsWith(tenantPrefix)
+      || (tenant.tenantId === 'owner'
+        && key.startsWith(PENDING_UNSUBSCRIBE_PREFIX)
+        && !key.slice(PENDING_UNSUBSCRIBE_PREFIX.length).includes(':')))
+    .map((key) => key.startsWith(tenantPrefix)
+      ? key.slice(tenantPrefix.length)
+      : key.slice(PENDING_UNSUBSCRIBE_PREFIX.length)));
+}
+
+function createUnsubscribeToken_(leadId) {
+  const tenant = ACTIVE_TENANT_CONTEXT || assertExecutionTenantAccess_();
+  if (!tenant) throw new Error('ColdPilot workspace is unavailable for unsubscribe links.');
+  const targetLeadId = String(leadId || '').trim();
+  const payload = `${tenant.tenantId}.${targetLeadId}`;
+  return `${payload}.${signUnsubscribePayload_(payload)}`;
+}
+
+function resolveUnsubscribeTarget_(token) {
+  const value = String(token || '').trim();
+  if (!value) return null;
+  const parts = value.split('.');
+
+  if (parts.length === 3) {
+    const tenant = getTenantById_(parts[0]);
+    const leadId = parts[1];
+    const payload = `${parts[0]}.${leadId}`;
+    if (!tenant || !leadId || !constantTimeEquals_(parts[2], signUnsubscribePayload_(payload))) return null;
+    return { tenant: tenant, leadId: leadId };
+  }
+
+  // Links sent before customer workspaces were introduced belong to the owner workspace.
+  return { tenant: ensureOwnerTenant_(), leadId: value, legacy: true };
+}
+
+function signUnsubscribePayload_(payload) {
+  const signature = Utilities.computeHmacSha256Signature(
+    String(payload || ''),
+    getUnsubscribeSecret_()
+  );
+  return signature.map((byte) => (`0${((Number(byte) + 256) % 256).toString(16)}`).slice(-2)).join('');
+}
+
+function getUnsubscribeSecret_() {
+  const properties = PropertiesService.getScriptProperties();
+  const existing = String(properties.getProperties()[UNSUBSCRIBE_SECRET_PROPERTY] || '');
+  if (existing) return existing;
+  const secret = `${Utilities.getUuid()}${Utilities.getUuid()}`;
+  properties.setProperty(UNSUBSCRIBE_SECRET_PROPERTY, secret);
+  return secret;
+}
+
+function constantTimeEquals_(left, right) {
+  const leftValue = String(left || '');
+  const rightValue = String(right || '');
+  let mismatch = leftValue.length ^ rightValue.length;
+  const length = Math.max(leftValue.length, rightValue.length);
+  for (let index = 0; index < length; index += 1) {
+    mismatch |= (leftValue.charCodeAt(index) || 0) ^ (rightValue.charCodeAt(index) || 0);
+  }
+  return mismatch === 0;
+}
+
+function normalizePendingUnsubscribeTarget_(target) {
+  if (target && target.tenant && target.leadId) return target;
+  const tenant = ACTIVE_TENANT_CONTEXT || assertExecutionTenantAccess_() || ensureOwnerTenant_();
+  return { tenant: tenant, leadId: String(target || '') };
+}
+
+function pendingUnsubscribeKey_(tenantId, leadId) {
+  return `${PENDING_UNSUBSCRIBE_PREFIX}${String(tenantId)}:${String(leadId)}`;
+}
+
+function pendingUnsubscribeKeyForTarget_(target) {
+  if (target.legacy) return `${PENDING_UNSUBSCRIBE_PREFIX}${String(target.leadId)}`;
+  return pendingUnsubscribeKey_(target.tenant.tenantId, target.leadId);
+}
+
+function unsubscribeNotFoundResult_() {
+  return {
+    ok: false,
+    title: 'Unsubscribe link not found',
+    message: 'We could not find this outreach record. You can still reply unsubscribe to stop future notes.'
+  };
 }
 
 function suppressionMap_() {
@@ -2491,7 +2918,11 @@ function safeGmailSearchPhrase_(value) {
 }
 
 function getSpreadsheet_() {
-  return SpreadsheetApp.openById(SPREADSHEET_ID);
+  const tenant = ACTIVE_TENANT_CONTEXT || assertExecutionTenantAccess_();
+  if (!tenant || !tenant.spreadsheetId) {
+    throw new Error('ColdPilot workspace is not available for this account.');
+  }
+  return SpreadsheetApp.openById(tenant.spreadsheetId);
 }
 
 function getSheet_(name) {
@@ -2620,5 +3051,176 @@ function getNextSendAt_(sentAt, nextStep) {
 }
 
 function getCurrentUserEmail_() {
-  return Session.getActiveUser().getEmail() || Session.getEffectiveUser().getEmail();
+  return normalizeEmail_(Session.getActiveUser().getEmail() || Session.getEffectiveUser().getEmail());
+}
+
+function assertDashboardRuntime_() {
+  if (PUBLIC_UNSUBSCRIBE_ONLY) {
+    throw new Error('Access denied. This deployment accepts unsubscribe requests only.');
+  }
+}
+
+function assertCustomerAccess_() {
+  assertDashboardRuntime_();
+  const activeEmail = normalizeEmail_(Session.getActiveUser().getEmail());
+  if (!activeEmail) {
+    throw new Error('Access denied. Sign in with the Google account that was invited to ColdPilot.');
+  }
+
+  const adminEmail = getAdminEmail_();
+  const tenant = activeEmail === adminEmail
+    ? ensureOwnerTenant_()
+    : getTenantByEmail_(activeEmail);
+  if (!tenant) {
+    throw new Error('Access denied. This Google account has not been invited to ColdPilot.');
+  }
+  if (tenant.status !== 'active') {
+    throw new Error('Access revoked. Contact the ColdPilot owner to restore this account.');
+  }
+
+  ACTIVE_TENANT_CONTEXT = tenant;
+  return tenant;
+}
+
+function assertExecutionTenantAccess_() {
+  if (ACTIVE_TENANT_CONTEXT) {
+    return ACTIVE_TENANT_CONTEXT.status === 'active' ? ACTIVE_TENANT_CONTEXT : null;
+  }
+
+  const email = getCurrentUserEmail_();
+  if (!email) return null;
+  const tenant = email === getAdminEmail_()
+    ? ensureOwnerTenant_()
+    : getTenantByEmail_(email);
+  if (!tenant || tenant.status !== 'active') return null;
+  ACTIVE_TENANT_CONTEXT = tenant;
+  return tenant;
+}
+
+function assertOwnerAccess_() {
+  const tenant = assertCustomerAccess_();
+  if (tenant.email !== getAdminEmail_()) {
+    throw new Error('Access denied. Customer management is available only to the ColdPilot owner.');
+  }
+  return tenant;
+}
+
+function getAdminEmail_() {
+  const properties = PropertiesService.getScriptProperties();
+  const stored = String((properties.getProperties()[ADMIN_EMAIL_PROPERTY]) || '').trim().toLowerCase();
+  if (stored) return stored;
+
+  const ownerEmail = String(Session.getEffectiveUser().getEmail() || '').trim().toLowerCase();
+  if (!ownerEmail) throw new Error('ColdPilot owner could not be verified.');
+
+  properties.setProperty(ADMIN_EMAIL_PROPERTY, ownerEmail);
+  return ownerEmail;
+}
+
+function configureSaasOwner_() {
+  const activeEmail = normalizeEmail_(Session.getActiveUser().getEmail());
+  const effectiveEmail = normalizeEmail_(Session.getEffectiveUser().getEmail());
+  if (!activeEmail || activeEmail !== effectiveEmail) {
+    throw new Error('Run configureSaasOwner from the Apps Script editor while signed in as the owner.');
+  }
+
+  const properties = PropertiesService.getScriptProperties();
+  const existingAdmin = normalizeEmail_(properties.getProperties()[ADMIN_EMAIL_PROPERTY]);
+  if (existingAdmin && existingAdmin !== activeEmail) {
+    throw new Error('ColdPilot already has a different owner configured.');
+  }
+  properties.setProperty(ADMIN_EMAIL_PROPERTY, activeEmail);
+  ACTIVE_TENANT_CONTEXT = null;
+  return ensureOwnerTenant_();
+}
+
+function ensureOwnerTenant_() {
+  const adminEmail = getAdminEmail_();
+  const existing = getTenantByEmail_(adminEmail);
+  if (existing) return existing;
+
+  const now = new Date().toISOString();
+  return saveTenant_({
+    tenantId: 'owner',
+    email: adminEmail,
+    status: 'active',
+    spreadsheetId: SPREADSHEET_ID,
+    createdAt: now,
+    updatedAt: now,
+    revokedAt: '',
+    role: 'owner'
+  });
+}
+
+function getTenantByEmail_(email) {
+  const normalizedEmail = normalizeEmail_(email);
+  if (!normalizedEmail) return null;
+  const raw = PropertiesService.getScriptProperties().getProperties()[tenantPropertyKey_(normalizedEmail)];
+  if (!raw) return null;
+  try {
+    const tenant = JSON.parse(raw);
+    tenant.email = normalizeEmail_(tenant.email || normalizedEmail);
+    tenant.status = tenant.status === 'revoked' ? 'revoked' : 'active';
+    return tenant;
+  } catch (error) {
+    return null;
+  }
+}
+
+function getTenantById_(tenantId) {
+  const targetId = String(tenantId || '').trim();
+  if (!targetId) return null;
+  return listTenants_().find((tenant) => String(tenant.tenantId) === targetId) || null;
+}
+
+function listTenants_() {
+  const properties = PropertiesService.getScriptProperties().getProperties();
+  return Object.keys(properties)
+    .filter((key) => key.startsWith(TENANT_PROPERTY_PREFIX))
+    .map((key) => {
+      try {
+        return JSON.parse(properties[key]);
+      } catch (error) {
+        return null;
+      }
+    })
+    .filter((tenant) => tenant && tenant.email && tenant.spreadsheetId)
+    .map((tenant) => ({
+      ...tenant,
+      email: normalizeEmail_(tenant.email),
+      status: tenant.status === 'revoked' ? 'revoked' : 'active'
+    }));
+}
+
+function saveTenant_(tenant) {
+  const normalizedEmail = normalizeEmail_(tenant && tenant.email);
+  if (!normalizedEmail) throw new Error('A valid customer email is required.');
+  const record = {
+    ...tenant,
+    email: normalizedEmail,
+    status: tenant.status === 'revoked' ? 'revoked' : 'active'
+  };
+  PropertiesService.getScriptProperties().setProperty(
+    tenantPropertyKey_(normalizedEmail),
+    JSON.stringify(record)
+  );
+  return record;
+}
+
+function tenantPropertyKey_(email) {
+  return `${TENANT_PROPERTY_PREFIX}${normalizeEmail_(email)}`;
+}
+
+function normalizeEmail_(value) {
+  return String(value || '').trim().toLowerCase();
+}
+
+function withTenantContext_(tenant, callback) {
+  const previous = ACTIVE_TENANT_CONTEXT;
+  ACTIVE_TENANT_CONTEXT = tenant;
+  try {
+    return callback();
+  } finally {
+    ACTIVE_TENANT_CONTEXT = previous;
+  }
 }

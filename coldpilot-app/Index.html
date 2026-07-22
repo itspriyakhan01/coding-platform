@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <base target="_top">
     <title>ColdPilot</title>
-    <?!= include('Styles'); ?>
+    <?!= include_('Styles'); ?>
   </head>
   <body>
     <main class="app-shell">
@@ -20,6 +20,7 @@
           <button class="nav-item" data-tab="sequence">Campaign</button>
           <button class="nav-item" data-tab="queue">Queue</button>
           <button class="nav-item" data-tab="settings">Settings</button>
+          <button id="admin-nav" class="nav-item" data-tab="admin" hidden>Customers</button>
         </nav>
       </aside>
 
@@ -44,9 +45,10 @@
         <section id="tab-sequence" class="tab-panel"></section>
         <section id="tab-queue" class="tab-panel"></section>
         <section id="tab-settings" class="tab-panel"></section>
+        <section id="tab-admin" class="tab-panel"></section>
       </section>
     </main>
 
-    <?!= include('Client'); ?>
+    <?!= include_('Client'); ?>
   </body>
 </html>

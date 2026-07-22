@@ -13,6 +13,10 @@ function stylesSource() {
   return fs.readFileSync('coldpilot-app/Styles.html', 'utf8');
 }
 
+function indexSource() {
+  return fs.readFileSync('coldpilot-app/Index.html', 'utf8');
+}
+
 function loadClientContext() {
   const context = {
     console,
@@ -250,14 +254,35 @@ test('dashboard explains that automatic sending runs every minute while closed',
   assert.match(script, /Automatic sends are checked every minute, even while this app is closed/);
 });
 
-test('open dashboard auto sync stands down when background trigger is installed', () => {
+test('open dashboard runs due automation when the background heartbeat is stale', () => {
   const script = clientScript();
   const autoSyncBlock = script.match(/function startAutoReplySync\(\) \{[\s\S]*?\n\}/)?.[0] || '';
 
-  assert.match(autoSyncBlock, /state\.triggerStatus\?\.installed/);
+  assert.match(autoSyncBlock, /maybeRunOpenAppAutomation\(\)/);
+  assert.match(autoSyncBlock, /backgroundHeartbeatIsFresh\(\)/);
   assert.match(autoSyncBlock, /return/);
   assert.match(autoSyncBlock, /syncReplies\(\{\s*silent:\s*true\s*\}\)/);
+  assert.match(script, /function hasDueAutomaticEnrollment\(now = Date\.now\(\)\)/);
+  assert.match(script, /\.outreachHeartbeat\(\)/);
+  assert.match(script, /HEARTBEAT_STALE_MS\s*=\s*2\s*\*\s*60\s*\*\s*1000/);
   assert.match(script, /function syncReplies\(options = \{\}\)/);
+});
+
+test('open app automation targets only due enrollments in automatic campaigns', () => {
+  const context = loadClientContext();
+  vm.runInContext(`
+    state.campaigns = [
+      { campaignId: 'automatic', automationStatus: 'automatic' },
+      { campaignId: 'manual', automationStatus: 'manual' }
+    ];
+    state.enrollments = [
+      { campaignId: 'manual', status: 'ready', nextSendAt: '2026-07-22T10:00:00.000Z' },
+      { campaignId: 'automatic', status: 'ready', nextSendAt: '2026-07-22T11:00:00.000Z' }
+    ];
+  `, context);
+
+  assert.equal(context.hasDueAutomaticEnrollment(new Date('2026-07-22T10:30:00.000Z').getTime()), false);
+  assert.equal(context.hasDueAutomaticEnrollment(new Date('2026-07-22T11:01:00.000Z').getTime()), true);
 });
 
 test('settings hides manual background trigger controls from customers', () => {
@@ -276,6 +301,14 @@ test('settings exposes unsubscribe footer toggle', () => {
   assert.match(script, /include-unsubscribe-footer/);
   assert.match(script, /Add unsubscribe footer to every email/);
   assert.match(script, /includeUnsubscribeFooter:\s*document\.querySelector\('#include-unsubscribe-footer'\)\?\.checked/);
+});
+
+test('settings saves an editable business mailing address', () => {
+  const script = clientScript();
+
+  assert.match(script, /id="physical-address"/);
+  assert.match(script, /Business mailing address/);
+  assert.match(script, /physicalAddress:\s*document\.querySelector\('#physical-address'\)\?\.value\?\.trim\(\)/);
 });
 
 test('queue only previews leads due within the next 24 hours', () => {
@@ -429,6 +462,23 @@ test('campaign toolbar wraps instead of forcing one overflowing row', () => {
 
   assert.match(toolbarRule, /flex-wrap:\s*wrap/);
   assert.doesNotMatch(toolbarRule, /repeat\(4,\s*auto\)/);
+});
+
+test('owner-only customer manager supports invite revoke restore and link sharing', () => {
+  const index = indexSource();
+  const script = clientScript();
+
+  assert.match(index, /id="admin-nav"[^>]*hidden/);
+  assert.match(index, /id="tab-admin"/);
+  assert.match(script, /state\.isAdmin/);
+  assert.match(script, /\.inviteCustomer\(/);
+  assert.match(script, /\.updateCustomerAccess\(/);
+  assert.match(script, /data-customer-access="revoked:/);
+  assert.match(script, /data-customer-access="active:/);
+  assert.match(script, /data-copy-customer-link=/);
+  assert.match(script, /copyCustomerAppLink/);
+  assert.match(script, /will not send an invitation email/);
+  assert.doesNotMatch(script, /resendCustomerInvitation/);
 });
 
 test('client script parses after dialog wiring changes', () => {
