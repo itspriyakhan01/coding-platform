@@ -1,4 +1,5 @@
 const assert = require('node:assert/strict');
+const crypto = require('node:crypto');
 const fs = require('node:fs');
 const test = require('node:test');
 const vm = require('node:vm');
@@ -19,11 +20,14 @@ function scriptPropertiesStub(properties = new Map(), events = []) {
   };
 }
 
-function loadCode(overrides = {}) {
+function loadCode(overrides = {}, options = {}) {
   const context = {
     console,
     Utilities: {
-      getUuid: () => 'test-uuid'
+      getUuid: () => 'test-uuid',
+      computeHmacSha256Signature: (value, key) => Array.from(
+        crypto.createHmac('sha256', String(key)).update(String(value)).digest()
+      )
     },
     GmailApp: {
       getThreadById: () => null,
@@ -44,8 +48,16 @@ function loadCode(overrides = {}) {
     ...overrides
   };
 
+  let source = fs.readFileSync('coldpilot-app/Code.gs', 'utf8');
+  if (options.publicUnsubscribeOnly) {
+    source = source.replace(
+      'const PUBLIC_UNSUBSCRIBE_ONLY = false;',
+      'const PUBLIC_UNSUBSCRIBE_ONLY = true;'
+    );
+  }
+
   vm.createContext(context);
-  vm.runInContext(fs.readFileSync('coldpilot-app/Code.gs', 'utf8'), context);
+  vm.runInContext(source, context);
   return context;
 }
 
@@ -414,6 +426,7 @@ function renderFooter({ settings = {}, body = 'Body', htmlBody = '<p>Body</p>' }
       })
     }
   });
+  context.getGlobalUnsubscribeUrl_ = () => '';
 
   return context.appendComplianceFooter_(
     { id: 'lead-1', email: 'alex@example.com' },
@@ -454,6 +467,7 @@ function runSaveCampaignSequence({ leads, sequence, enrollments = [] }) {
   context.upsertCampaign_ = () => ({ campaignId: 'default', name: 'Default Campaign' });
   context.readObjects_ = (name) => {
     const tables = {
+      Campaigns: [{ campaignId: 'default', name: 'Default Campaign' }],
       SequenceSteps: [],
       Leads: leads,
       CampaignEnrollments: enrollments
@@ -496,6 +510,7 @@ function runSaveAutomaticCampaign({ leads = [], sequence = [], existingTriggers 
   });
   context.readObjects_ = (name) => {
     const tables = {
+      Campaigns: [{ campaignId: 'default', name: 'Default Campaign' }],
       Settings: [],
       SequenceSteps: [],
       Leads: leads
@@ -671,6 +686,48 @@ function runEnrollmentSendBatch({ enrollments, campaigns }) {
   return { writes, appends, enrollments: enrollmentRows };
 }
 
+function guardedClaimHarness({ leads, campaigns, sequence, enrollments = [] }) {
+  let leadRows = leads.map((row) => ({ ...row }));
+  let campaignRows = campaigns.map((row) => ({ ...row }));
+  let sequenceRows = sequence.map((row) => ({ ...row }));
+  let enrollmentRows = enrollments.map((row) => ({ ...row }));
+  const context = loadCode({
+    ScriptApp: {
+      getService: () => ({ getUrl: () => '' })
+    }
+  });
+
+  context.ensureDatabase_ = () => {};
+  context.getCurrentUserEmail_ = () => 'sender@example.com';
+  context.readObjects_ = (name) => {
+    const tables = {
+      Settings: [{ key: 'includeUnsubscribeFooter', value: 'false' }],
+      Leads: leadRows,
+      CampaignEnrollments: enrollmentRows,
+      Campaigns: campaignRows,
+      SequenceSteps: sequenceRows,
+      SentEmails: [],
+      SuppressionList: []
+    };
+    return (tables[name] || []).map((row) => ({ ...row }));
+  };
+  context.writeObjects_ = (name, rows) => {
+    const copy = rows.map((row) => ({ ...row }));
+    if (name === 'Leads') leadRows = copy;
+    if (name === 'CampaignEnrollments') enrollmentRows = copy;
+  };
+
+  return {
+    context,
+    claims: (limit = 10, options) => context.claimDueSends_(limit, options),
+    leads: () => leadRows.map((row) => ({ ...row })),
+    enrollments: () => enrollmentRows.map((row) => ({ ...row })),
+    setLeads: (rows) => { leadRows = rows.map((row) => ({ ...row })); },
+    setCampaigns: (rows) => { campaignRows = rows.map((row) => ({ ...row })); },
+    setSequence: (rows) => { sequenceRows = rows.map((row) => ({ ...row })); }
+  };
+}
+
 function runUnsubscribeMutation({ leads, enrollments }) {
   const writes = {};
   const context = loadCode();
@@ -707,7 +764,7 @@ test('syncReplies records replies for done leads after the final campaign step',
   const { writes, appends } = runSync({
     leads: [lead],
     searchResults: {
-      'in:anywhere newer_than:30d': [thread('thread-1', [inbound])]
+      'in:anywhere newer_than:1d': [thread('thread-1', [inbound])]
     }
   });
 
@@ -735,7 +792,7 @@ test('syncReplies accepts a send-as alias reply from the exact stored thread', (
   const { writes, appends } = runSync({
     leads: [lead],
     searchResults: {
-      'in:anywhere newer_than:30d': [thread('thread-1', [inbound])]
+      'in:anywhere newer_than:1d': [thread('thread-1', [inbound])]
     }
   });
 
@@ -762,7 +819,7 @@ test('syncReplies never records a mailer-daemon notice as a thread reply', () =>
   const { writes, appends } = runSync({
     leads: [lead],
     searchResults: {
-      'in:anywhere newer_than:30d': [thread('thread-1', [failureNotice])]
+      'in:anywhere newer_than:1d': [thread('thread-1', [failureNotice])]
     }
   });
 
@@ -791,7 +848,7 @@ test('normal reply preserves an active sequence when campaign stopOnReply is fal
     campaigns: [{ campaignId: 'broadcast', stopOnReply: false }],
     leads: [lead],
     searchResults: {
-      'in:anywhere newer_than:30d': [thread('thread-1', [inbound])]
+      'in:anywhere newer_than:1d': [thread('thread-1', [inbound])]
     }
   });
 
@@ -832,7 +889,7 @@ test('normal reply stops only the matching campaign enrollment', () => {
       { leadId: 'lead-1', enrollmentId: 'e-b', campaignId: 'b', threadId: 'thread-b', subject: 'Campaign B', sentAt: '2026-07-10T09:00:00.000Z' }
     ],
     searchResults: {
-      'in:anywhere newer_than:30d': [thread('thread-a', [inbound])]
+      'in:anywhere newer_than:1d': [thread('thread-a', [inbound])]
     }
   });
 
@@ -867,7 +924,7 @@ test('unsubscribe reply stops every enrollment for the email', () => {
       { leadId: 'lead-1', enrollmentId: 'e-a', campaignId: 'a', threadId: 'thread-a', subject: 'Campaign A', sentAt: '2026-07-10T10:00:00.000Z' }
     ],
     searchResults: {
-      'in:anywhere newer_than:30d': [thread('thread-a', [inbound])]
+      'in:anywhere newer_than:1d': [thread('thread-a', [inbound])]
     }
   });
 
@@ -893,7 +950,7 @@ test('unsubscribe after an earlier reply still stops every enrollment', () => {
       { leadId: 'lead-1', enrollmentId: 'e-a', campaignId: 'a', threadId: 'thread-a', subject: 'Campaign A', sentAt: '2026-07-10T10:00:00.000Z' }
     ],
     searchResults: {
-      'in:anywhere newer_than:30d': [thread('thread-a', [inbound])]
+      'in:anywhere newer_than:1d': [thread('thread-a', [inbound])]
     }
   });
 
@@ -927,7 +984,7 @@ test('unsubscribe reply always stops matching rows when campaign stopOnReply is 
     campaigns: [{ campaignId: 'broadcast', stopOnReply: false }],
     leads: leads,
     searchResults: {
-      'in:anywhere newer_than:30d': [thread('thread-1', [inbound])]
+      'in:anywhere newer_than:1d': [thread('thread-1', [inbound])]
     }
   });
 
@@ -1164,7 +1221,7 @@ test('campaign analytics attribute shared contacts through enrollments', () => {
   assert.equal(campaignB.replies, 0);
 });
 
-test('mutating server actions use the script lock for parallel spreadsheet writes', () => {
+test('mutating server actions use a per-customer lock for parallel spreadsheet writes', () => {
   const source = codeSource();
   const actions = [
     'setupDatabase',
@@ -1181,12 +1238,13 @@ test('mutating server actions use the script lock for parallel spreadsheet write
     'removeOutreachTrigger'
   ];
 
+  assert.match(source, /LockService\.getUserLock/);
   assert.match(source, /function withScriptLock_\([\s\S]*lock\.tryLock\([^)]+\)[\s\S]*finally[\s\S]*lock\.releaseLock\(\)/);
   actions.forEach((action) => {
     assert.match(
       source,
-      new RegExp(`function ${action}\\([^)]*\\) \\{\\s*return withScriptLock_\\(\\(\\) => \\{`),
-      `${action} should serialize writes with the script lock`
+      new RegExp(`function ${action}\\([^)]*\\) \\{\\s*(?:(?:const \\w+ = )?assertCustomerAccess_\\(\\);\\s*)?return withScriptLock_\\(\\(\\) => \\{`),
+      `${action} should serialize writes with the customer lock`
     );
   });
   assert.doesNotMatch(
@@ -1224,7 +1282,7 @@ test('syncReplies ignores unsubscribe text that only appears in quoted original 
   const { writes } = runSync({
     leads: [lead],
     searchResults: {
-      'in:anywhere newer_than:30d': [thread('thread-1', [inbound])]
+      'in:anywhere newer_than:1d': [thread('thread-1', [inbound])]
     }
   });
 
@@ -1254,7 +1312,7 @@ test('syncReplies catches replies by sent subject when Gmail thread id was not s
       threadId: ''
     }],
     searchResults: {
-      'in:anywhere newer_than:30d': [thread('thread-1', [inbound])]
+      'in:anywhere newer_than:1d': [thread('thread-1', [inbound])]
     }
   });
 
@@ -1285,7 +1343,7 @@ test('syncReplies does not treat unrelated newer emails as campaign replies', ()
       threadId: ''
     }],
     searchResults: {
-      'in:anywhere newer_than:30d': [thread('unrelated-thread', [unrelated])]
+      'in:anywhere newer_than:1d': [thread('unrelated-thread', [unrelated])]
     }
   });
 
@@ -1665,6 +1723,33 @@ test('saveSettings returns updated settings without reloading dashboard data', (
   });
 });
 
+test('saveSettings rejects the private dashboard as an unsubscribe endpoint', () => {
+  const context = loadCode();
+  context.ensureDatabase_ = () => {};
+
+  assert.throws(
+    () => context.saveSettings({
+      unsubscribeBaseUrl: 'https://script.google.com/macros/s/AKfycbxFBXOwZmK_v-TMyCHdPtKOLtouoZAMdV22X8FwPX8dbsYVLutWetN_WIUaP1CMijGjag/exec'
+    }),
+    /public unsubscribe deployment/i
+  );
+});
+
+test('stored dashboard URL is never used to generate unsubscribe links', () => {
+  const properties = new Map([
+    ['coldPilotDashboardUrl', 'https://script.google.com/macros/s/dashboard/exec'],
+    ['coldPilotUnsubscribeUrl', 'https://script.google.com/macros/s/dashboard/exec']
+  ]);
+  const context = loadCode({
+    PropertiesService: scriptPropertiesStub(properties)
+  });
+
+  const unsubscribeUrl = context.getGlobalUnsubscribeUrl_();
+
+  assert.match(unsubscribeUrl, /AKfycbz6YCs0V4KLNETtRvkx53rAwrtHmAXTQoVljoOQW-zV5eSdZ8_vDKh6OXOPzmm63-qgTg/);
+  assert.equal(properties.get('coldPilotUnsubscribeUrl'), unsubscribeUrl);
+});
+
 test('appendComplianceFooter adds unsubscribe footer by default', () => {
   const result = renderFooter({
     settings: {
@@ -1673,7 +1758,7 @@ test('appendComplianceFooter adds unsubscribe footer by default', () => {
     }
   });
 
-  assert.match(result.body, /Unsubscribe: https:\/\/example\.com\/out\?unsubscribe=lead-1/);
+  assert.match(result.body, /Unsubscribe: https:\/\/example\.com\/out\?unsubscribe=owner\.lead-1\.[a-f0-9]{64}/);
   assert.match(result.body, /Mailing address: 123 Market St/);
   assert.match(result.htmlBody, /Unsubscribe/);
   assert.match(result.htmlBody, /123 Market St/);
@@ -1692,9 +1777,21 @@ test('appendComplianceFooter skips automatic footer when setting is off', () => 
   assert.equal(result.htmlBody, '<p>Body</p>');
 });
 
-test('plain text compliance footer does not create an HTML alternative', () => {
+test('legacy mailing address prompt is never sent as a real address', () => {
   const result = renderFooter({
-    body: 'Plain message',
+    settings: {
+      unsubscribeBaseUrl: 'https://example.com/out',
+      physicalAddress: 'Add your business mailing address here'
+    }
+  });
+
+  assert.doesNotMatch(result.body, /Add your business mailing address here/);
+  assert.doesNotMatch(result.htmlBody, /Add your business mailing address here/);
+});
+
+test('plain text compliance footer sends the same HTML unsubscribe button', () => {
+  const result = renderFooter({
+    body: 'Plain <message>\n\nReply unsubscribe if you do not want more notes.',
     htmlBody: '',
     settings: {
       unsubscribeBaseUrl: 'https://example.com/out',
@@ -1702,8 +1799,12 @@ test('plain text compliance footer does not create an HTML alternative', () => {
     }
   });
 
-  assert.match(result.body, /Unsubscribe: https:\/\/example\.com\/out\?unsubscribe=lead-1/);
-  assert.equal(result.htmlBody, '');
+  assert.match(result.body, /Unsubscribe: https:\/\/example\.com\/out\?unsubscribe=owner\.lead-1\.[a-f0-9]{64}/);
+  assert.doesNotMatch(result.body, /Reply unsubscribe if you do not want more notes/);
+  assert.match(result.htmlBody, /Plain &lt;message&gt;<\/div>/);
+  assert.match(result.htmlBody, /display:inline-block/);
+  assert.match(result.htmlBody, /background:#eef4ff/);
+  assert.match(result.htmlBody, />Unsubscribe<\/a>/);
 });
 
 test('saveCampaignSequence prepares hidden automation when campaign is automatic', () => {
@@ -1722,7 +1823,7 @@ test('saveCampaignSequence prepares hidden automation when campaign is automatic
   assert.equal(writes.Settings.find((setting) => setting.key === 'triggerInstalledBy').value, 'sender@example.com');
 });
 
-test('automatic campaign save refreshes an existing background trigger to the current cadence', () => {
+test('automatic campaign save preserves one healthy background trigger', () => {
   const existingTrigger = {
     getHandlerFunction: () => 'outreachHeartbeat'
   };
@@ -1737,20 +1838,35 @@ test('automatic campaign save refreshes an existing background trigger to the cu
     }]
   });
 
-  assert.deepEqual(deletedTriggers, [existingTrigger]);
-  assert.deepEqual(createdTriggers, [{ handler: 'outreachHeartbeat', minutes: 1 }]);
+  assert.deepEqual(deletedTriggers, []);
+  assert.deepEqual(createdTriggers, []);
+});
+
+test('legacy heartbeat bypasses browser auth only for its real installed trigger event', () => {
+  const context = loadCode({
+    ScriptApp: {
+      getProjectTriggers: () => [{
+        getHandlerFunction: () => 'outreachHeartbeat',
+        getUniqueId: () => 'installed-trigger-1'
+      }]
+    }
+  });
+
+  assert.equal(context.isVerifiedOutreachTriggerEvent_({ triggerUid: 'installed-trigger-1' }, 'outreachHeartbeat'), true);
+  assert.equal(context.isVerifiedOutreachTriggerEvent_({ triggerUid: 'forged-trigger' }, 'outreachHeartbeat'), false);
+  assert.equal(context.isVerifiedOutreachTriggerEvent_({}, 'outreachHeartbeat'), false);
 });
 
 test('automatic heartbeat preserves Gmail send failures for dashboard diagnostics', () => {
   const settings = {};
   const context = loadCode();
   context.ensureDatabase_ = () => {};
-  context.syncReplies = () => ({});
+  context.syncReplies_ = () => ({});
   context.readObjects_ = (name) => name === 'Settings'
     ? [{ key: 'autoSendEnabled', value: 'true' }, { key: 'autoSendCap', value: '10' }]
     : [];
   context.objectFromSettings_ = (rows) => Object.fromEntries(rows.map((row) => [row.key, row.value]));
-  context.sendDueBatch = () => ({
+  context.sendDueBatch_ = () => ({
     sendSummary: {
       claimed: 1,
       sent: 0,
@@ -1782,11 +1898,11 @@ test('automatic heartbeat sends even when the legacy global switch is false and 
         { key: 'dailyCap', value: '25' }
       ]
     : [];
-  context.sendDueBatch = (limit, options) => {
+  context.sendDueBatch_ = (limit, options) => {
     calls.push({ type: 'send', limit, options });
     return { sendSummary: { claimed: 1, sent: 1, failed: 0, paused: 0, skipped: 0, errors: [] } };
   };
-  context.syncReplies = (options) => {
+  context.syncReplies_ = (options) => {
     calls.push({ type: 'sync', options });
     throw new Error('Gmail search temporarily failed');
   };
@@ -1797,12 +1913,43 @@ test('automatic heartbeat sends even when the legacy global switch is false and 
   const result = context.outreachHeartbeat();
 
   assert.deepEqual(calls.map((call) => call.type), ['send', 'sync']);
-  assert.equal(calls[0].limit, 10);
+  assert.equal(calls[0].limit, null);
   assert.equal(calls[0].options.automatedOnly, true);
   assert.equal(calls[0].options.skipBootstrap, true);
   assert.equal(result.sendSummary.sent, 1);
   assert.equal(settings.lastHeartbeatError, '');
   assert.equal(settings.lastReplySyncError, 'Gmail search temporarily failed');
+  assert.ok(settings.lastReplySyncAttemptAt);
+});
+
+test('automatic heartbeat checks sends every minute but throttles Gmail reply scans', () => {
+  const calls = [];
+  const now = Date.now();
+  const context = loadCode();
+  context.ensureDatabase_ = () => {};
+  context.readObjects_ = (name) => name === 'Settings'
+    ? [{ key: 'lastReplySyncAt', value: new Date(now).toISOString() }]
+    : [];
+  context.sendDueBatch_ = (limit, options) => {
+    calls.push({ type: 'send', limit, options });
+    return { sendSummary: { claimed: 0, sent: 0, failed: 0, paused: 0, skipped: 0, errors: [] } };
+  };
+  context.syncReplies_ = () => calls.push({ type: 'sync' });
+  context.setSetting_ = () => {};
+
+  context.outreachHeartbeat();
+
+  assert.deepEqual(calls.map((call) => call.type), ['send']);
+  assert.equal(calls[0].limit, null);
+});
+
+test('reply sync searches only the recent cursor window after the first scan', () => {
+  const context = loadCode();
+  const query = context.recentGmailSearchQuery_('2026-07-19T10:00:00.000Z');
+  const expected = Math.floor((Date.parse('2026-07-19T10:00:00.000Z') - 2 * 60 * 1000) / 1000);
+
+  assert.equal(query, `after:${expected}`);
+  assert.equal(context.recentGmailSearchQuery_(''), 'newer_than:1d');
 });
 
 test('stale interrupted send claims return to the due queue', () => {
@@ -2055,6 +2202,10 @@ test('same-thread follow-up sends through a verified reply draft', () => {
   const targetThread = {
     getId: () => 'thread-1',
     getFirstMessageSubject: () => 'Original subject',
+    getMessages: () => [{
+      getTo: () => 'alex@example.com',
+      getFrom: () => 'sender@example.com'
+    }],
     createDraftReplyAll: (body, options) => {
       events.push({ type: 'draft', body, options });
       return {
@@ -2086,6 +2237,10 @@ test('same-thread follow-up rejects a reply draft attached to another Gmail thre
   let sent = false;
   const targetThread = {
     getId: () => 'thread-1',
+    getMessages: () => [{
+      getTo: () => 'alex@example.com',
+      getFrom: () => 'sender@example.com'
+    }],
     createDraftReplyAll: () => ({
       getMessage: () => ({ getThread: () => ({ getId: () => 'thread-2' }) }),
       deleteDraft: () => { deleted = true; },
@@ -2136,6 +2291,61 @@ test('same-thread follow-up refuses a mismatched stored Gmail thread before send
 
   assert.equal(result, null);
   assert.equal(sent, false);
+});
+
+test('same-thread follow-up refuses a stored thread belonging to another recipient', () => {
+  let replied = false;
+  const wrongThread = {
+    getId: () => 'thread-1',
+    getMessages: () => [{
+      getTo: () => 'someone-else@example.com',
+      getFrom: () => 'sender@example.com'
+    }],
+    createDraftReplyAll: () => {
+      replied = true;
+      throw new Error('must not reply to the wrong recipient thread');
+    }
+  };
+  const context = loadCode();
+  context.GmailApp = {
+    getThreadById: () => wrongThread,
+    search: () => []
+  };
+
+  const result = context.sendCampaignMessage_(
+    { id: 'lead-1', email: 'alex@example.com', status: 'waiting', threadId: 'thread-1' },
+    { step: 2, threadMode: 'followup' },
+    'Follow-up',
+    'Body',
+    '',
+    []
+  );
+
+  assert.equal(result, null);
+  assert.equal(replied, false);
+});
+
+test('inbox reply thread lookup rejects a stored thread for another recipient', () => {
+  const wrongThread = {
+    getId: () => 'wrong-thread',
+    getFirstMessageSubject: () => 'quick idea',
+    getMessages: () => [{
+      getTo: () => 'someone-else@example.com',
+      getFrom: () => 'sender@example.com'
+    }]
+  };
+  const context = loadCode();
+  context.GmailApp = {
+    getThreadById: () => wrongThread,
+    search: () => []
+  };
+
+  const result = context.getReplyThread_(
+    { threadId: 'wrong-thread', subject: 'Re: quick idea' },
+    { email: 'alex@example.com' }
+  );
+
+  assert.equal(result, null);
 });
 
 test('new-thread step disambiguates a subject already used for that lead', () => {
@@ -2516,6 +2726,391 @@ test('syncReplies uses bounded Gmail searches instead of one search per lead', (
   assert.ok(searchQueries.length <= 2, searchQueries.join('\n'));
 });
 
+test('syncReplies uses the Advanced Gmail API without spending GmailApp search quota', () => {
+  const body = Buffer.from('Yes, please send the details.').toString('base64url');
+  const writes = {};
+  const appends = {};
+  const apiCalls = [];
+  const context = loadCode({
+    Utilities: {
+      getUuid: () => 'reply-1',
+      base64DecodeWebSafe: (value) => Array.from(Buffer.from(value, 'base64url')),
+      newBlob: (bytes) => ({ getDataAsString: () => Buffer.from(bytes).toString('utf8') })
+    },
+    Gmail: {
+      Users: {
+        Messages: {
+          list: (userId, options) => {
+            apiCalls.push({ method: 'list', userId, options });
+            return { messages: [{ id: 'message-1', threadId: 'thread-1' }] };
+          },
+          get: (userId, messageId, options) => {
+            apiCalls.push({ method: 'get', userId, messageId, options });
+            return {
+              id: messageId,
+              threadId: 'thread-1',
+              labelIds: ['INBOX'],
+              internalDate: String(Date.parse('2026-07-19T10:05:00.000Z')),
+              payload: {
+                mimeType: 'text/plain',
+                headers: [
+                  { name: 'From', value: 'Alex <alex@example.com>' },
+                  { name: 'Subject', value: 'Re: Quick idea' }
+                ],
+                body: { data: body }
+              }
+            };
+          }
+        }
+      }
+    },
+    GmailApp: {
+      search: () => {
+        throw new Error('GmailApp search quota must not be used');
+      }
+    }
+  });
+  context.ensureDatabase_ = () => {};
+  context.getBootstrapData = () => ({ ok: true });
+  context.readObjects_ = (name) => {
+    const tables = {
+      Settings: [{ key: 'lastReplySyncAt', value: '2026-07-19T10:00:00.000Z' }],
+      Leads: [{
+        id: 'lead-1',
+        email: 'alex@example.com',
+        status: 'waiting',
+        lastSentAt: '2026-07-19T10:00:00.000Z',
+        nextSendAt: '2026-07-20T10:00:00.000Z',
+        threadId: 'thread-1'
+      }],
+      Campaigns: [{ campaignId: 'default', stopOnReply: true }],
+      Replies: [],
+      SentEmails: [{
+        leadId: 'lead-1',
+        campaignId: 'default',
+        subject: 'Quick idea',
+        sentAt: '2026-07-19T10:00:00.000Z',
+        threadId: 'thread-1'
+      }]
+    };
+    return (tables[name] || []).map((row) => ({ ...row }));
+  };
+  context.writeObjects_ = (name, rows) => {
+    writes[name] = rows.map((row) => ({ ...row }));
+  };
+  context.appendObjects_ = (name, rows) => {
+    appends[name] = (appends[name] || []).concat(rows.map((row) => ({ ...row })));
+  };
+  context.addSuppression_ = () => {};
+  context.getCurrentUserEmail_ = () => 'sender@example.com';
+
+  context.syncReplies();
+
+  assert.deepEqual(apiCalls.map((call) => call.method), ['list', 'get']);
+  assert.match(apiCalls[0].options.q, /after:\d+ -from:me/);
+  assert.equal(writes.Leads[0].status, 'replied');
+  assert.equal(appends.Replies[0].leadId, 'lead-1');
+});
+
+test('Apps Script manifest enables the Advanced Gmail API', () => {
+  const manifest = JSON.parse(fs.readFileSync('coldpilot-app/appsscript.json', 'utf8'));
+  const gmail = manifest.dependencies.enabledAdvancedServices.find((service) => service.serviceId === 'gmail');
+
+  assert.deepEqual(gmail, { userSymbol: 'Gmail', version: 'v1', serviceId: 'gmail' });
+});
+
+test('Apps Script web app runs as each invited Google user', () => {
+  const manifest = JSON.parse(fs.readFileSync('coldpilot-app/appsscript.json', 'utf8'));
+
+  assert.equal(manifest.webapp.executeAs, 'USER_ACCESSING');
+  assert.equal(manifest.webapp.access, 'ANYONE');
+});
+
+test('public deployment base URL cannot load the ColdPilot dashboard', () => {
+  const outputs = [];
+  const tenant = {
+    tenantId: 'tenant-1',
+    email: 'customer@example.com',
+    status: 'active',
+    spreadsheetId: 'sheet-1'
+  };
+  const properties = new Map([
+    ['coldPilotAdminEmail', 'owner@example.com'],
+    ['coldPilotTenant:customer@example.com', JSON.stringify(tenant)]
+  ]);
+  const context = loadCode({
+    HtmlService: htmlServiceStub(outputs),
+    PropertiesService: scriptPropertiesStub(properties),
+    Session: {
+      getActiveUser: () => ({ getEmail: () => 'customer@example.com' }),
+      getEffectiveUser: () => ({ getEmail: () => 'owner@example.com' })
+    }
+  }, { publicUnsubscribeOnly: true });
+
+  context.doGet({ parameter: {} });
+
+  assert.match(outputs[0], /Access denied/i);
+  assert.doesNotMatch(outputs[0], /Cold outreach control room/i);
+  assert.throws(() => context.getBootstrapData(), /unsubscribe requests only/i);
+  assert.throws(() => context.sendDueBatch(), /unsubscribe requests only/i);
+});
+
+test('public deployment still accepts unsubscribe confirmation requests', () => {
+  const context = loadCode({}, { publicUnsubscribeOnly: true });
+  context.resolveUnsubscribeTarget_ = () => null;
+
+  const result = JSON.parse(JSON.stringify(context.confirmUnsubscribe('invalid-token')));
+
+  assert.equal(result.ok, false);
+  assert.match(result.title, /not found/i);
+});
+
+test('dashboard RPCs reject an uninvited account even when called without the UI', () => {
+  const context = loadCode({
+    Session: {
+      getActiveUser: () => ({ getEmail: () => 'visitor@example.com' }),
+      getEffectiveUser: () => ({ getEmail: () => 'owner@example.com' })
+    }
+  });
+
+  assert.throws(() => context.getBootstrapData(), /Access denied/);
+  assert.throws(() => context.sendDueBatch(), /Access denied/);
+  assert.throws(() => context.deleteLeads(['lead-1']), /Access denied/);
+});
+
+test('dashboard RPCs and templates are protected by the customer boundary', () => {
+  const source = codeSource();
+  const protectedActions = [
+    'setupDatabase',
+    'getBootstrapData',
+    'importLeads',
+    'saveSequence',
+    'saveCampaignSequence',
+    'createCampaign',
+    'deleteCampaign',
+    'deleteLead',
+    'deleteLeads',
+    'assignCampaignToLeads',
+    'saveSettings',
+    'sendDueBatch',
+    'syncReplies',
+    'installOutreachTrigger',
+    'removeOutreachTrigger',
+    'sendInboxReply'
+  ];
+
+  protectedActions.forEach((action) => {
+    assert.match(source, new RegExp(`function ${action}\\([^)]*\\) \\{\\s*(?:const tenant = )?assertCustomerAccess_\\(\\);`));
+  });
+  assert.match(source, /function outreachHeartbeat\(e\) \{\s*if \(!isVerifiedOutreachTriggerEvent_\(e, 'outreachHeartbeat'\)\) assertCustomerAccess_\(\);/);
+  assert.match(source, /function assertCustomerAccess_\(\) \{\s*assertDashboardRuntime_\(\);/);
+  ['getCustomerAdminData', 'inviteCustomer', 'updateCustomerAccess'].forEach((action) => {
+    assert.match(source, new RegExp(`function ${action}\\([^)]*\\) \\{[\\s\\S]{0,80}assertOwnerAccess_\\(\\)`));
+  });
+  assert.match(source, /function include_\(filename\)/);
+  assert.doesNotMatch(source, /XFrameOptionsMode\.ALLOWALL/);
+  assert.match(source, /ScriptApp\.newTrigger\('outreachHeartbeat'\)/);
+});
+
+test('an invited customer passes app access but cannot manage other customers', () => {
+  const tenant = {
+    tenantId: 'tenant-1',
+    email: 'customer@example.com',
+    status: 'active',
+    spreadsheetId: 'sheet-1'
+  };
+  const properties = new Map([
+    ['coldPilotAdminEmail', 'owner@example.com'],
+    ['coldPilotTenant:customer@example.com', JSON.stringify(tenant)]
+  ]);
+  const context = loadCode({
+    PropertiesService: scriptPropertiesStub(properties),
+    Session: {
+      getActiveUser: () => ({ getEmail: () => 'customer@example.com' }),
+      getEffectiveUser: () => ({ getEmail: () => 'customer@example.com' })
+    }
+  });
+
+  assert.deepEqual(JSON.parse(JSON.stringify(context.assertCustomerAccess_())), tenant);
+  assert.throws(() => context.getCustomerAdminData(), /only to the ColdPilot owner/);
+});
+
+test('owner invitation provisions and shares an isolated customer workspace', () => {
+  const owner = {
+    tenantId: 'owner',
+    email: 'owner@example.com',
+    status: 'active',
+    spreadsheetId: 'owner-sheet',
+    role: 'owner'
+  };
+  const properties = new Map([
+    ['coldPilotAdminEmail', owner.email],
+    ['coldPilotTenant:owner@example.com', JSON.stringify(owner)],
+    ['coldPilotDashboardUrl', 'https://script.google.com/macros/s/dashboard/exec'],
+    ['coldPilotUnsubscribeUrl', 'https://script.google.com/macros/s/unsubscribe/exec']
+  ]);
+  const sharedWith = [];
+  const initialized = [];
+  const customerSpreadsheet = {
+    getId: () => 'customer-sheet',
+    addEditor: (email) => sharedWith.push(email),
+    removeEditor: () => {}
+  };
+  const context = loadCode({
+    PropertiesService: scriptPropertiesStub(properties),
+    Session: {
+      getActiveUser: () => ({ getEmail: () => owner.email }),
+      getEffectiveUser: () => ({ getEmail: () => owner.email })
+    },
+    SpreadsheetApp: {
+      create: () => customerSpreadsheet,
+      openById: (spreadsheetId) => ({
+        getId: () => spreadsheetId,
+        addEditor: (email) => sharedWith.push(email),
+        removeEditor: () => {}
+      })
+    },
+    ScriptApp: {
+      getService: () => ({ getUrl: () => 'https://script.google.com/macros/s/dashboard/exec' })
+    }
+  });
+  context.readObjects_ = () => [];
+  context.resetDatabase_ = () => initialized.push(context.getSpreadsheet_().getId());
+  context.setSetting_ = () => {};
+
+  const result = JSON.parse(JSON.stringify(context.inviteCustomer('Customer@Example.com')));
+  const customer = JSON.parse(properties.get('coldPilotTenant:customer@example.com'));
+
+  assert.equal(result.ok, true);
+  assert.equal(customer.email, 'customer@example.com');
+  assert.equal(customer.status, 'active');
+  assert.equal(customer.spreadsheetId, 'customer-sheet');
+  assert.deepEqual(sharedWith, ['customer@example.com']);
+  assert.deepEqual(initialized, ['customer-sheet']);
+  assert.match(result.customerLink, /^https:\/\/script\.google\.com\/macros\/s\/dashboard\/exec\?customer=/);
+  assert.equal(result.admin.customers[0].accessUrl, result.customerLink);
+  assert.doesNotMatch(codeSource(), /MailApp\.sendEmail/);
+});
+
+test('each customer gets a distinct link that rejects another customer tenant id', () => {
+  const context = loadCode();
+  const dashboardUrl = 'https://script.google.com/macros/s/dashboard/exec';
+  const first = {
+    tenantId: 'tenant-one',
+    email: 'first@example.com',
+    role: 'customer'
+  };
+  const second = {
+    tenantId: 'tenant-two',
+    email: 'second@example.com',
+    role: 'customer'
+  };
+
+  assert.equal(
+    context.getCustomerAccessUrl_(first, dashboardUrl),
+    `${dashboardUrl}?customer=tenant-one`
+  );
+  assert.notEqual(
+    context.getCustomerAccessUrl_(first, dashboardUrl),
+    context.getCustomerAccessUrl_(second, dashboardUrl)
+  );
+  assert.doesNotThrow(() => context.assertMatchingCustomerLink_({ parameter: { customer: 'tenant-one' } }, first));
+  assert.throws(
+    () => context.assertMatchingCustomerLink_({ parameter: { customer: 'tenant-two' } }, first),
+    /different ColdPilot workspace/
+  );
+});
+
+test('owner revoke blocks dashboard and background execution for that customer', () => {
+  const owner = {
+    tenantId: 'owner',
+    email: 'owner@example.com',
+    status: 'active',
+    spreadsheetId: 'owner-sheet',
+    role: 'owner'
+  };
+  const customer = {
+    tenantId: 'tenant-1',
+    email: 'customer@example.com',
+    status: 'active',
+    spreadsheetId: 'customer-sheet',
+    role: 'customer'
+  };
+  const properties = new Map([
+    ['coldPilotAdminEmail', owner.email],
+    ['coldPilotTenant:owner@example.com', JSON.stringify(owner)],
+    ['coldPilotTenant:customer@example.com', JSON.stringify(customer)]
+  ]);
+  const removedEditors = [];
+  const ownerContext = loadCode({
+    PropertiesService: scriptPropertiesStub(properties),
+    Session: {
+      getActiveUser: () => ({ getEmail: () => owner.email }),
+      getEffectiveUser: () => ({ getEmail: () => owner.email })
+    },
+    SpreadsheetApp: {
+      openById: () => ({
+        addEditor: () => {},
+        removeEditor: (email) => removedEditors.push(email)
+      })
+    },
+    ScriptApp: {
+      getService: () => ({ getUrl: () => '' })
+    }
+  });
+
+  ownerContext.updateCustomerAccess(customer.email, 'revoked');
+  const revoked = JSON.parse(properties.get('coldPilotTenant:customer@example.com'));
+  assert.equal(revoked.status, 'revoked');
+  assert.deepEqual(removedEditors, [customer.email]);
+
+  const customerContext = loadCode({
+    PropertiesService: scriptPropertiesStub(properties),
+    Session: {
+      getActiveUser: () => ({ getEmail: () => customer.email }),
+      getEffectiveUser: () => ({ getEmail: () => customer.email })
+    }
+  });
+  assert.throws(() => customerContext.assertCustomerAccess_(), /Access revoked/);
+  assert.deepEqual(JSON.parse(JSON.stringify(customerContext.outreachHeartbeat_())), { ok: false, revoked: true });
+});
+
+test('signed unsubscribe tokens resolve only to their customer workspace', () => {
+  const owner = {
+    tenantId: 'owner',
+    email: 'owner@example.com',
+    status: 'active',
+    spreadsheetId: 'owner-sheet'
+  };
+  const customer = {
+    tenantId: 'tenant-1',
+    email: 'customer@example.com',
+    status: 'active',
+    spreadsheetId: 'customer-sheet'
+  };
+  const properties = new Map([
+    ['coldPilotAdminEmail', owner.email],
+    ['coldPilotTenant:owner@example.com', JSON.stringify(owner)],
+    ['coldPilotTenant:customer@example.com', JSON.stringify(customer)],
+    ['coldPilotUnsubscribeSecret', 'test-secret']
+  ]);
+  const context = loadCode({
+    PropertiesService: scriptPropertiesStub(properties),
+    Session: {
+      getActiveUser: () => ({ getEmail: () => customer.email }),
+      getEffectiveUser: () => ({ getEmail: () => customer.email })
+    }
+  });
+
+  context.assertCustomerAccess_();
+  const token = context.createUnsubscribeToken_('lead-1');
+  const target = JSON.parse(JSON.stringify(context.resolveUnsubscribeTarget_(token)));
+
+  assert.equal(target.tenant.tenantId, customer.tenantId);
+  assert.equal(target.leadId, 'lead-1');
+  assert.equal(context.resolveUnsubscribeTarget_(token.replace('.lead-1.', '.lead-2.')), null);
+});
+
 test('unsubscribe GET renders a confirmation page without mutating lead state', () => {
   const outputs = [];
   const context = loadCode({
@@ -2532,6 +3127,7 @@ test('unsubscribe GET renders a confirmation page without mutating lead state', 
     mutationCalled = true;
     return { ok: true, title: 'mutated', message: 'mutated' };
   };
+  context.getGlobalUnsubscribeUrl_ = () => 'https://script.google.com/macros/s/public-unsubscribe/exec';
 
   context.doGet({ parameter: { unsubscribe: 'lead-1' } });
 
@@ -2539,7 +3135,7 @@ test('unsubscribe GET renders a confirmation page without mutating lead state', 
   assert.match(outputs[0], /method="post"/i);
   assert.match(outputs[0], /name="unsubscribe"/i);
   assert.match(outputs[0], /value="lead-1"/i);
-  assert.match(outputs[0], /action="https:\/\/script\.google\.com\/macros\/s\/test\/exec"/i);
+  assert.match(outputs[0], /action="https:\/\/script\.google\.com\/macros\/s\/public-unsubscribe\/exec"/i);
   assert.match(outputs[0], /google\.script\.run/i);
   assert.match(outputs[0], /withSuccessHandler/i);
   assert.match(outputs[0], /confirmUnsubscribe/i);
@@ -2564,7 +3160,10 @@ test('unsubscribe confirmation marks pending before persistence and clears after
 
   const result = JSON.parse(JSON.stringify(context.confirmUnsubscribe('lead-1')));
 
-  assert.deepEqual(events.map((event) => event.type), ['set', 'persist', 'delete']);
+  const unsubscribeEvents = events.filter((event) =>
+    event.type === 'persist' || String(event.key || '').startsWith('pendingUnsubscribe:')
+  );
+  assert.deepEqual(unsubscribeEvents.map((event) => event.type), ['set', 'persist', 'delete']);
   assert.equal(properties.has('pendingUnsubscribe:lead-1'), false);
   assert.deepEqual(result, { ok: true, title: 'You are unsubscribed', message: 'Stopped.' });
 });
@@ -2726,6 +3325,57 @@ test('automated send only sends due leads from automatic campaigns', () => {
   assert.deepEqual(appends.SentEmails.map((email) => email.recipient), ['auto@example.com']);
 });
 
+test('send claiming has no ColdPilot batch or daily cap', () => {
+  const leads = Array.from({ length: 3 }, (_, index) => ({
+    id: `lead-${index}`,
+    email: `lead-${index}@example.com`,
+    campaignId: 'auto',
+    status: 'ready',
+    currentStep: 1,
+    nextSendAt: '2026-07-09T10:00:00.000Z'
+  }));
+  const harness = guardedClaimHarness({
+    leads,
+    campaigns: [{ campaignId: 'auto', automationStatus: 'automatic' }],
+    sequence: [{ campaignId: 'auto', step: 1, subject: 'Hello', body: 'Hi', threadMode: 'new' }]
+  });
+
+  const claims = harness.claims(1, { automatedOnly: true });
+
+  assert.equal(claims.length, 3);
+});
+
+test('one heartbeat claims all ten leads due this minute and leaves later leads queued', () => {
+  const dueAt = new Date(Date.now() - 1000).toISOString();
+  const laterAt = new Date(Date.now() + 3 * 60 * 1000).toISOString();
+  const leads = Array.from({ length: 10 }, (_, index) => ({
+    id: `due-${index}`,
+    email: `due-${index}@example.com`,
+    campaignId: 'auto',
+    status: 'ready',
+    currentStep: 1,
+    nextSendAt: dueAt
+  })).concat({
+    id: 'later',
+    email: 'later@example.com',
+    campaignId: 'auto',
+    status: 'ready',
+    currentStep: 1,
+    nextSendAt: laterAt
+  });
+  const harness = guardedClaimHarness({
+    leads,
+    campaigns: [{ campaignId: 'auto', automationStatus: 'automatic' }],
+    sequence: [{ campaignId: 'auto', step: 1, subject: 'Hello', body: 'Hi', threadMode: 'new' }]
+  });
+
+  const claims = harness.claims(null, { automatedOnly: true });
+
+  assert.equal(claims.length, 10);
+  assert.deepEqual(Array.from(claims, (claim) => claim.lead.id), leads.slice(0, 10).map((lead) => lead.id));
+  assert.equal(harness.leads().find((lead) => lead.id === 'later').status, 'ready');
+});
+
 test('manual send includes manual and automatic campaigns but skips paused campaigns', () => {
   const campaigns = [
     { campaignId: 'auto', name: 'Auto', automationStatus: 'automatic' },
@@ -2828,5 +3478,154 @@ test('two campaigns due for one contact are both claimed and sent', () => {
   assert.deepEqual(
     enrollments.map((row) => row.threadId),
     ['thread-a', 'thread-b']
+  );
+});
+
+test('missing or invalid sending times are never treated as due', () => {
+  const context = loadCode();
+  const now = new Date('2026-07-18T10:00:00.000Z');
+
+  assert.equal(context.isSendDue_('', now), false);
+  assert.equal(context.isSendDue_('not-a-date', now), false);
+  assert.equal(context.isSendDue_('2026-07-18T09:59:00.000Z', now), true);
+  assert.equal(context.sendTimeIssue_(''), 'Not sent: sending time is missing');
+  assert.equal(context.sendTimeIssue_('not-a-date'), 'Not sent: sending time is invalid');
+});
+
+test('a missing campaign step is not replaced with step one and does not consume batch capacity', () => {
+  const dueAt = '2020-01-01T09:15:00.000Z';
+  const harness = guardedClaimHarness({
+    campaigns: [{ campaignId: 'default', status: 'active', automationStatus: 'manual' }],
+    sequence: [{
+      campaignId: 'default',
+      step: 1,
+      subject: 'Correct message',
+      body: 'Correct body',
+      messageMode: 'plain',
+      threadMode: 'new'
+    }],
+    leads: [{
+      id: 'lead-missing-step',
+      email: 'missing@example.com',
+      campaignId: 'default',
+      status: 'waiting',
+      currentStep: 2,
+      nextSendAt: dueAt
+    }, {
+      id: 'lead-valid',
+      email: 'valid@example.com',
+      campaignId: 'default',
+      status: 'ready',
+      currentStep: 1,
+      nextSendAt: dueAt
+    }]
+  });
+
+  const claims = harness.claims(1);
+
+  assert.equal(claims.length, 1);
+  assert.equal(claims[0].lead.id, 'lead-valid');
+  assert.match(harness.leads()[0].lastActivity, /message 2 is missing/);
+});
+
+test('empty or invalid campaign messages are blocked before Gmail', () => {
+  const harness = guardedClaimHarness({
+    campaigns: [{ campaignId: 'default', status: 'active', automationStatus: 'automatic' }],
+    sequence: [{
+      campaignId: 'default',
+      step: 1,
+      subject: '',
+      body: '',
+      messageMode: 'plain',
+      threadMode: 'new'
+    }],
+    leads: [{
+      id: 'lead-1',
+      email: 'alex@example.com',
+      campaignId: 'default',
+      status: 'ready',
+      currentStep: 1,
+      nextSendAt: '2020-01-01T09:15:00.000Z'
+    }]
+  });
+
+  assert.equal(harness.claims(10, { automatedOnly: true }).length, 0);
+  assert.match(harness.leads()[0].lastActivity, /subject is empty/);
+});
+
+test('pre-send guard blocks campaign content changed after claiming', () => {
+  const originalStep = {
+    campaignId: 'default',
+    step: 1,
+    subject: 'Original subject',
+    body: 'Original body',
+    messageMode: 'plain',
+    threadMode: 'new'
+  };
+  const harness = guardedClaimHarness({
+    campaigns: [{ campaignId: 'default', status: 'active', automationStatus: 'automatic' }],
+    sequence: [originalStep],
+    leads: [{
+      id: 'lead-1',
+      email: 'alex@example.com',
+      campaignId: 'default',
+      status: 'ready',
+      currentStep: 1,
+      nextSendAt: '2020-01-01T09:15:00.000Z'
+    }]
+  });
+  const claim = harness.claims(1, { automatedOnly: true })[0];
+  harness.setSequence([{ ...originalStep, body: 'Changed after claim' }]);
+
+  assert.equal(harness.context.claimedSendBlockReason_(claim), 'Skipped: campaign message changed before send');
+});
+
+test('pre-send guard blocks recipient and campaign state changed after claiming', () => {
+  const campaign = { campaignId: 'default', status: 'active', automationStatus: 'automatic' };
+  const step = {
+    campaignId: 'default',
+    step: 1,
+    subject: 'Hello',
+    body: 'Body',
+    messageMode: 'plain',
+    threadMode: 'new'
+  };
+  const lead = {
+    id: 'lead-1',
+    email: 'alex@example.com',
+    campaignId: 'default',
+    status: 'ready',
+    currentStep: 1,
+    nextSendAt: '2020-01-01T09:15:00.000Z'
+  };
+  const recipientHarness = guardedClaimHarness({ campaigns: [campaign], sequence: [step], leads: [lead] });
+  const recipientClaim = recipientHarness.claims(1, { automatedOnly: true })[0];
+  recipientHarness.setLeads(recipientHarness.leads().map((row) => ({ ...row, email: 'other@example.com' })));
+  assert.equal(recipientHarness.context.claimedSendBlockReason_(recipientClaim), 'Skipped: recipient changed or is invalid');
+
+  const campaignHarness = guardedClaimHarness({ campaigns: [campaign], sequence: [step], leads: [lead] });
+  const campaignClaim = campaignHarness.claims(1, { automatedOnly: true })[0];
+  campaignHarness.setCampaigns([{ ...campaign, automationStatus: 'paused' }]);
+  assert.equal(campaignHarness.context.claimedSendBlockReason_(campaignClaim), 'Skipped: campaign is no longer enabled for this send');
+});
+
+test('assignment rejects a stale campaign id instead of falling back to default', () => {
+  assert.throws(() => runAssignCampaignWithoutBootstrap({
+    leads: [{ id: 'lead-1', email: 'alex@example.com' }],
+    campaigns: [{ campaignId: 'default', name: 'Default Campaign' }],
+    campaignId: 'deleted-campaign'
+  }), /valid campaign/);
+});
+
+test('saving rejects a stale campaign id instead of creating another campaign', () => {
+  const context = loadCode();
+  context.ensureDatabase_ = () => {};
+  context.readObjects_ = (name) => name === 'Campaigns'
+    ? [{ campaignId: 'default', name: 'Default Campaign' }]
+    : [];
+
+  assert.throws(
+    () => context.saveCampaignSequence('deleted-campaign', 'Deleted Campaign', []),
+    /no longer exists/
   );
 });
